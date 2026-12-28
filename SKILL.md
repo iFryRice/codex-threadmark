@@ -16,8 +16,8 @@ description: 用户明确调用 $threadmark 时，依据本轮会话语义生成
 
 ## 操作步骤
 
-1. 取本 SKILL.md 所在目录中 rename.mjs 的绝对路径作为 $tool。必须在原工作目录运行，避免切换目录。PowerShell 用变量和参数数组传值，不将对话文本拼成脚本。先预览，运行 node $tool preview --project $project --topic $topic。用户只要求预览时到此为止。
-2. 状态查询运行 node $tool status。用户要求恢复时仅运行 node $tool restore。仅当上一次经验证的写入仍然有效且有原名时可恢复。
+1. 取本 SKILL.md 所在目录中 rename.mjs 的绝对路径作为 $tool。必须在原工作目录运行，避免切换目录。PowerShell 用变量和参数数组传值，不将对话文本拼成脚本。只查询状态时运行 node $tool status。要求恢复时仅运行 node $tool restore。仅当上一次经验证的写入仍然有效且有原名时可恢复。
+2. 预览或命名时先运行 node $tool preview --project $project --topic $topic。用户只要求预览时到此为止。
 3. 明确要求命名或单独调用 $threadmark 时，运行 node $tool apply --project $project --topic $topic。默认保护非空标题。若用户明确要求替换当前已有标题，才可先用 status 读取本对话原名，并在核对用户指定的原名（如有）后给 apply 追加 --expect $oldName。只允许一次，遇到标题变化不能改用新原名重试。
 4. 默认操作返回 protected 时说明保留原名，并给出候选，不能自行追加 --expect。遇到 external_change、uncertain、busy 或校验错误时停止，不删除记录或重试。若需沙箱授权遵循宿主流程，禁止绕过。
 5. 仅在 renamed、unchanged、restored 或读取状态确认后报告实际标题。deferred 表示未命名，protected 表示未覆盖。桌面侧栏可能延迟同步，勿切换窗口或重启。

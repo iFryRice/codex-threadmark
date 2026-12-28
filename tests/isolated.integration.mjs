@@ -46,7 +46,7 @@ function copyTool(home) {
   const source = dirname(import.meta.dirname);
   const target = join(home, 'tool');
   mkdirSync(join(target, 'src'), { recursive: true });
-  for (const file of ['rename.mjs', 'settings.json', 'projects.json']) {
+  for (const file of ['rename.mjs', 'settings.json', 'projects.json', 'auto-start.mjs']) {
     assert(lstatSync(join(source, file)).isFile());
     copyFileSync(join(source, file), join(target, file));
   }
@@ -57,7 +57,7 @@ function copyTool(home) {
   return join(target, 'rename.mjs');
 }
 
-async function seedThread(cli, cwd, env) {
+async function seedThread(cli, cwd, env, named = true) {
   const proc = spawn(cli, ['app-server', '--stdio'], {
     cwd, env, shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
   });
@@ -82,7 +82,8 @@ async function seedThread(cli, cwd, env) {
     }
   }
   try {
-    await request('initialize', { clientInfo: { name: origin, version: '1.0.0' } });
+    await request('initialize', { clientInfo: { name: origin, version: '1.0.0' },
+      capabilities: { experimentalApi: true } });
     send({ method: 'initialized', params: {} });
     const { thread } = await request('thread/start', {
       cwd, ephemeral: false, model: 'test', modelProvider: 'test',
@@ -94,7 +95,14 @@ async function seedThread(cli, cwd, env) {
     const local = relative(toNamespacedPath(env.CODEX_HOME), toNamespacedPath(thread.path));
     assert(local && !isAbsolute(local) && local !== '..' && !local.startsWith('..' + sep),
       'Thread storage escaped the test profile');
-    await request('thread/name/set', { threadId: thread.id, name: initial });
+    if (named) {
+      await request('thread/name/set', { threadId: thread.id, name: initial });
+    } else {
+      // Persist the otherwise empty fixture without starting a billable model turn.
+      await request('thread/inject_items', { threadId: thread.id, items: [{
+        type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Example task' }]
+      }] });
+    }
     return thread.id;
   } finally {
     proc.stdin.end();
@@ -125,13 +133,14 @@ async function main() {
       ...env, CODEX_THREAD_ID: threadId, CODEX_SESSION_ID: threadId,
       CODEX_APP_RUNTIME_CLI_PATH: cli, CODEX_INTERNAL_ORIGINATOR_OVERRIDE: origin,
     };
+    let input;
     function run(...args) {
       const result = spawnSync(process.execPath, [tool, ...args], {
         cwd, env: testEnv, shell: false, windowsHide: true, timeout: 60000,
-        killSignal: 'SIGKILL', encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+        killSignal: 'SIGKILL', encoding: 'utf8', input, stdio: ['pipe', 'pipe', 'pipe'],
       });
       assert.ifError(result.error);
-      assert.equal(result.status, 0, 'Isolated CLI command failed: ' + args[0]);
+      assert.equal(result.status, 0, 'Isolated CLI command failed: ' + args[0] + ' ' + result.stderr.slice(0, 250));
       return JSON.parse(result.stdout);
     }
     const apply = ['apply', '--project', 'Codex', '--topic', '会话自动命名'];
@@ -140,6 +149,25 @@ async function main() {
     assert.equal(run(...apply, '--expect', initial).status, 'renamed');
     assert.equal(run('status').name, desired);
     assert.equal(run('restore').status, 'restored');
+    assert.equal(run('status').name, initial);
+    // Simulate the hook event and the active model's structured response.
+    // The server and cross-process title writes are real. No hook trust is granted.
+    const fresh = await seedThread(cli, cwd, env, false);
+    testEnv.CODEX_SESSION_ID = testEnv.CODEX_THREAD_ID = fresh;
+    const event = { hook_event_name: 'SessionStart', source: 'startup', session_id: fresh, cwd };
+    const hook = spawnSync(process.execPath, [join(dirname(tool), 'auto-start.mjs')], {
+      cwd, env: testEnv, encoding: 'utf8', input: JSON.stringify(event), windowsHide: true, timeout: 5000,
+    });
+    assert.equal(hook.status, 0);
+    const instruction = JSON.parse(hook.stdout).hookSpecificOutput.additionalContext;
+    const token = instruction.match(/--start '([\d.a-f]+)' --stdin/)[1];
+    input = JSON.stringify({ project: 'Codex', topic: '会话自动命名' });
+    assert.equal(run('auto', '--start', token, '--stdin').status, 'renamed');
+    assert.equal(run('status').name, desired);
+    input = JSON.stringify({ project: 'Atlas', topic: '其他任务' });
+    assert.equal(run('auto', '--start', token, '--stdin').status, 'protected');
+    testEnv.CODEX_SESSION_ID = testEnv.CODEX_THREAD_ID = threadId;
+    assert.equal(run('auto', '--start', token, '--stdin').reason, 'not_new_root');
     assert.equal(run('status').name, initial);
   } finally {
     // Only remove this run's freshly created directory, never a substituted path.
@@ -151,7 +179,7 @@ async function main() {
     'Refusing to clean an unexpected test path');
     rmSync(home, { recursive: true, maxRetries: 5, retryDelay: 200 });
   }
-  console.log('Isolated App Server smoke test passed: protected, renamed, verified, restored.');
+  console.log('Isolated App Server passed: restore, automatic naming, repeat and cross-thread protection.');
 }
 
 if (!process.env.NODE_TEST_CONTEXT) await main();

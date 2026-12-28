@@ -1,6 +1,7 @@
 import { mkdir, lstat, open, readFile, rename, unlink } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
+import { eligible } from './startup.mjs';
 
 export function fail(code, message) {
   throw Object.assign(new Error(message), { code });
@@ -106,13 +107,19 @@ function inspect(name, record) {
   return 'external_change';
 }
 
-export async function runAction(api, context, stateDir, { command, title, expect }) {
-  if (!['status', 'apply', 'restore'].includes(command)) fail('BAD_ACTION', '未知操作。');
-  if (command === 'apply' && (typeof title !== 'string' || !title.trim())) fail('NO_TITLE', '缺少新标题。');
+export async function runAction(api, context, stateDir, { command, title, expect, start }) {
+  if (!['status', 'apply', 'restore', 'auto'].includes(command)) fail('BAD_ACTION', '未知操作。');
+  if (['apply', 'auto'].includes(command) && (typeof title !== 'string' || !title.trim())) {
+    fail('NO_TITLE', '缺少新标题。');
+  }
   const { id } = context;
   const read = async () => verify(await api.readThread(id), context);
   const recordFile = join(stateDir, id + '.json');
-  const before = await read();
+  const initial = await api.readThread(id);
+  const before = verify(initial, context);
+  if (command === 'auto' && (expect !== undefined || !eligible(start, context, initial))) {
+    return { status: 'protected', reason: 'not_new_root' };
+  }
   const folder = await lstat(stateDir).catch(err => {
     if (err.code !== 'ENOENT') throw err;
   });

@@ -24,20 +24,22 @@ const usage = [
 
 function parse(argv) {
   const [command, ...args] = argv;
-  if (!['preview', 'apply', 'status', 'restore'].includes(command)) fail('USAGE', usage);
+  if (!['preview', 'apply', 'auto', 'status', 'restore'].includes(command)) fail('USAGE', usage);
   const options = {};
-  if (['preview', 'apply'].includes(command)) {
+  if (['preview', 'apply', 'auto'].includes(command)) {
     options.project = { type: 'string' };
     options.topic = { type: 'string' };
     options.stdin = { type: 'boolean' };
   }
   if (command === 'apply') options.expect = { type: 'string' };
+  if (command === 'auto') options.start = { type: 'string' };
   let parsed;
   try {
     parsed = parseArgs({ args, options, strict: true, allowPositionals: false, tokens: true });
   } catch { fail('USAGE', usage); }
   const { values, tokens } = parsed;
-  if (tokens.length !== Object.keys(values).length ||
+  if ((command === 'auto' && (!values.start || !values.stdin)) ||
+      tokens.length !== Object.keys(values).length ||
       (values.stdin && (values.project !== undefined || values.topic !== undefined)) ||
       (values.expect !== undefined && (!values.expect.trim() || /[\p{Cc}\p{Cf}]/u.test(values.expect)))) {
     fail('USAGE', usage);
@@ -87,15 +89,18 @@ async function candidate(args) {
 async function main(argv) {
   const args = parse(argv);
   let proposed;
-  if (args.command === 'preview' || args.command === 'apply') {
+  if (['preview', 'apply', 'auto'].includes(args.command)) {
     proposed = await candidate(args);
     if (!proposed.title) return { status: 'deferred', reason: proposed.reason };
+    if (args.command === 'auto' && (proposed.project === '项目简称' || proposed.topic === '任务主题')) {
+      return { status: 'deferred', reason: 'placeholder' };
+    }
     if (args.command === 'preview') return { status: 'preview', ...proposed };
   }
   const context = currentContext(process.env, process.cwd());
   const result = await withAppServer(context.executable, api =>
     runAction(api, context, join(root, '.state'), {
-      command: args.command, title: proposed?.title, expect: args.expect
+      command: args.command, title: proposed?.title, expect: args.expect, start: args.start
     })
   );
   if (proposed?.warnings.length) result.warnings = proposed.warnings;

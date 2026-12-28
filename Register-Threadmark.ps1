@@ -8,7 +8,7 @@ $root = (Resolve-Path -LiteralPath $PSScriptRoot).ProviderPath
 $directory = Join-Path $HOME '.agents\skills'
 $link = Join-Path $directory 'threadmark'
 foreach ($file in @('rename.mjs','SKILL.md','agents\openai.yaml','settings.json','projects.json',
-                    'src\app-server.mjs','src\naming.mjs','src\threadmark.mjs')) {
+                    'src\app-server.mjs','src\naming.mjs','src\threadmark.mjs','src\startup.mjs')) {
     if (-not (Test-Path -LiteralPath (Join-Path $root $file) -PathType Leaf)) { throw "Missing $file" }
 }
 $policy = Get-Content -LiteralPath (Join-Path $root 'agents\openai.yaml') -Raw
