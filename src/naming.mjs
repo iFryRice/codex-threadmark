@@ -1,0 +1,108 @@
+import { posix, win32 } from 'node:path';
+
+const isRecord = obj => obj !== null && typeof obj === 'object' &&
+  [Object.prototype, null].includes(Object.getPrototypeOf(obj));
+
+// Fail without echoing the proposed name. These checks cannot identify all personal data.
+const unsafe = [
+  /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}|¦∣│]/u,
+  /\\|:\/|(?:^|[\s("'=])(?:~|\.{1,2})?\/|^[a-z]:/iu,
+  /\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA)[\w-]{8,}|Bearer\s+[\w.-]+/iu,
+  /(?:password|passwd|token|api[ _-]?key|secret|密码|密钥|口令)\s*[:=]|-----BEGIN .*PRIVATE KEY-----/iu,
+  /[^\s@]@[a-z0-9.-]+\.[a-z]{2,}/iu,
+  /(?:^|\D)(?:1[3-9]\d{9}|\d{17}[\dX])(?:\D|$)/iu
+];
+
+function field(value) {
+  if (typeof value !== 'string') throw new TypeError('Invalid title field');
+  const normalized = value.normalize('NFKC');
+  if (unsafe.some(re => re.test(normalized))) throw new TypeError('Invalid or sensitive title field');
+  return value.normalize('NFC').trim().replace(/\s+/gu, ' ');
+}
+
+function directory(value) {
+  const windows = /^(?:[a-z]:[\\/]|[\\/]{2})/i.test(value);
+  const path = windows ? win32 : posix;
+  if (!path.isAbsolute(value)) return null;
+  const normalized = path.normalize(value);
+  const root = path.parse(normalized).root;
+  if (normalized === root) return null;
+  const key = windows ? normalized.toLowerCase() : normalized;
+  return { key: key.endsWith(path.sep) ? key : key + path.sep,
+    names: normalized.slice(root.length).split(path.sep).filter(Boolean) };
+}
+
+function projectName(explicit, cwd, { aliases, paths, genericNames }) {
+  if (!isRecord(aliases) || !isRecord(paths) || !Array.isArray(genericNames)) {
+    throw new TypeError('Invalid project configuration');
+  }
+  const generic = new Set(genericNames.map(name => field(name).toLowerCase()));
+  const known = new Map();
+  for (const [key, value] of Object.entries(aliases)) {
+    const alias = field(key).toLowerCase();
+    const label = field(value);
+    if (!alias || !label || known.has(alias)) throw new TypeError('Invalid project alias');
+    known.set(alias, label);
+  }
+  const resolve = (name, knownOnly = false) => {
+    const raw = field(name);
+    const short = raw.replace(/^\d{8}[-_. ]+/u, '').replace(/[-_. ]+v\d+(?:\.\d+)*$/iu, '').trim();
+    const canonical = known.get(raw.toLowerCase()) ?? known.get(short.toLowerCase()) ??
+      (knownOnly ? '' : short);
+    if (generic.has(canonical.toLowerCase()) || /^(?:\.{1,2}|\d{8}|[a-z]:)$/iu.test(canonical)) return '';
+    return canonical;
+  };
+
+  const specified = resolve(explicit);
+  if (specified) return specified;
+  const folder = directory(cwd);
+  if (!folder) return '';
+  let best = '';
+  let length = 0;
+  for (const [prefix, value] of Object.entries(paths)) {
+    const mapping = directory(prefix);
+    if (!mapping || !field(value)) throw new TypeError('Invalid project path mapping');
+    if (folder.key.startsWith(mapping.key) && mapping.key.length > length) {
+      best = resolve(value);
+      length = mapping.key.length;
+    }
+  }
+  if (length) return best;
+  const { names } = folder;
+  if (names.length === 2 && /^(?:home|users)$/i.test(names[0])) return '';
+  // A known project can have nested source directories. Never use a parent's
+  // arbitrary name (e.g. a user profile) as a fallback.
+  for (const segment of names.toReversed()) {
+    const project = resolve(segment, true);
+    if (project) return project;
+  }
+  return resolve(names.at(-1));
+}
+
+// Approximate sidebar width in CJK character units. Never truncate a title.
+function units(value) {
+  return [...value].reduce((sum, c) => sum + (c.codePointAt(0) < 128 ? 0.5 : 1), 0);
+}
+
+export function buildTitle(input, { cwd, settings, projects }) {
+  if (!isRecord(input) || Object.keys(input).some(k => !['ready', 'topic', 'project'].includes(k)) ||
+      (input.ready !== undefined && typeof input.ready !== 'boolean')) {
+    throw new TypeError('Invalid naming input');
+  }
+  if (input.ready === false) return { title: null, reason: 'not_ready' };
+  if (!isRecord(settings) || !isRecord(projects) || typeof cwd !== 'string') {
+    throw new TypeError('Invalid naming configuration');
+  }
+  const topic = field(input.topic ?? '');
+  const project = projectName(input.project ?? '', cwd, projects);
+  if (!topic) return { title: null, reason: 'missing_topic' };
+  if (!project) return { title: null, reason: 'missing_project' };
+  const title = project + ' | ' + topic;
+  const warnings = [];
+  for (const [key, value] of Object.entries({ project, topic, title })) {
+    const limit = settings[key + 'SoftLimit'];
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError('Invalid title width limit');
+    if (units(value) > limit) warnings.push(key + '_long');
+  }
+  return { title, project, topic, warnings };
+}

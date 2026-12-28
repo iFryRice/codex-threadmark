@@ -1,0 +1,7 @@
+/.state/
+/projects.local.json
+/node_modules/
+*.log
+.env
+.env.*
+!.env.example

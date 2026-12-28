@@ -1,0 +1,6 @@
+interface:
+  display_name: "题签 · Codex Threadmark"
+  short_description: "从当前对话提炼项目和主题，预览、命名或恢复本对话的侧栏标题"
+  default_prompt: "使用 $threadmark 按当前对话内容命名，已有标题默认保留。"
+policy:
+  allow_implicit_invocation: false

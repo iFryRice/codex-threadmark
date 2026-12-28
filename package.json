@@ -1,0 +1,12 @@
+{
+  "name": "codex-threadmark",
+  "version": "1.0.0",
+  "description": "题签 · Project-first titles for the current local Codex conversation",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "test:integration": "node tests/isolated.integration.mjs"
+  }
+}

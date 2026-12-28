@@ -1,0 +1,16 @@
+{
+  "paths": {},
+  "aliases": {
+    "codex-threadmark": "题签",
+    "threadmark": "题签",
+    "demo_benchmark": "示例评测",
+    "Atlas": "Atlas",
+    "Codex": "Codex",
+    ".codex": "Codex"
+  },
+  "genericNames": [
+    "Inbox", "Projects", "Workspace", "Workspaces", "Repos", "Home", "Users",
+    "Desktop", "Documents", "Downloads", "Temp", "tmp", "src", "tests", "scripts",
+    "build", "dist", "node_modules", ".git", ".venv"
+  ]
+}
