@@ -16,6 +16,23 @@ test('projects only the preview using desktop whitespace and UTF-16 truncation r
   }
 });
 
+test('renders a single leading Codex thread link only when new request text is visible', () => {
+  const label = 'Atlas | 图书清单';
+  const ref = '[' + label + '](codex://threads/12345678-0000-7000-8000-123456789abc)';
+  assert.equal(placeholderFromPreview(ref + '\n\n设计  编号'), label + ' 设计 编号');
+  assert.equal(placeholderFromPreview(ref + ' ' + '书'.repeat(80)),
+    label + ' ' + '书'.repeat(58 - label.length) + '…');
+  for (const text of [label, label + ' 设计编号', ref, ref + '\n  ', ref + '不分隔',
+    '请参考 ' + ref + ' 设计编号', ref + ' ' + ref + ' 设计编号', ref + ' 另一个 | 标题',
+    ref + ' 另一个｜标题', ref.replace('codex:', 'https:') + ' 设计编号',
+    ref.replace('12345678', 'invalid') + ' 设计编号', ref.replace('Atlas', 'A | B') + ' 设计编号',
+    ref.replace('Atlas', '书'.repeat(59)) + ' 设计编号', ref.replace('Atlas', ' ') + ' 设计编号',
+    ref.replace('图书', '图\u200b书') + ' 设计编号', ref.replace('图书', '图\u2028书') + ' 设计编号',
+    ref.replace('图书', '图\u2029书') + ' 设计编号', ref.replace('图书', '图  书') + ' 设计编号']) {
+    assert.equal(placeholderFromPreview(text), null);
+  }
+});
+
 // Use Node as an isolated JSONL peer. No test starts a real Codex process.
 const peer = String.raw`
   const { createInterface } = require('node:readline');
@@ -48,7 +65,10 @@ const peer = String.raw`
       if (params.includeTurns !== false || params.threadId !== 'root') process.exit(14);
       send({id: 10000, result: {ignored: true}});
       const turns = mode === 'history' ? ['PRIVATE_TEXT'] : [];
-      send({id, result: {thread: {id: params.threadId, preview: 'PRIVATE_PREVIEW', name, turns, writes}}});
+      const preview = mode === 'linked'
+        ? '[Atlas | 项目清单](codex://threads/12345678-0000-7000-8000-123456789abc) 为 Orchid 项目设计展品编号'
+        : 'PRIVATE_PREVIEW';
+      send({id, result: {thread: {id: params.threadId, preview, name, turns, writes}}});
     } else if (method === 'thread/name/set') {
       if (params.threadId !== 'root' || ++writes > 1) process.exit(15);
       name = params.name;
@@ -70,6 +90,15 @@ function mock(mode, timeoutMs = 5000) {
   };
   return run;
 }
+
+test('an explicit project in the request takes precedence over the linked project and topic', async () => {
+  await withAppServer(process.execPath, async api => {
+    assert.equal((await api.readThread('root', 'Atlas')).projectEvidence, 'conflict');
+    const current = await api.readThread('root', 'Orchid');
+    assert.equal(current.projectEvidence, 'declared');
+    assert.doesNotMatch(JSON.stringify(current), /Atlas|Orchid|threads\//);
+  }, mock('linked').options);
+});
 
 test('uses JSONL handshake, metadata-only reads, notifications and a single write', async () => {
   const fixture = mock('ok');

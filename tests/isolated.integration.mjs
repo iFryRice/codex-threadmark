@@ -15,10 +15,19 @@ import {
 import { createInterface } from 'node:readline';
 import pkg from '../package.json' with { type: 'json' };
 
-const sample = kind => kind === 'declared'
-  ? '为 Orchid 项目设计一套展品编号规则，区分展厅与展柜。'
-  : 'This is a long first message to exercise the local Codex sidebar preview in Threadmark.';
-const placeholder = prompt => prompt.length <= 60 ? prompt : prompt.slice(0, 59) + '…';
+const linkedTask = '沿用这个项目，按展厅整理清点表。' +
+  '每个展品一行，列出编号、展柜位置与说明文字。请补充一行虚构示例，方便测试导出和打印。';
+const samples = {
+  preview: 'This is a long first message to exercise the local Codex sidebar preview in Threadmark.',
+  declared: '为 Orchid 项目设计一套展品编号规则，区分展厅与展柜。',
+  linked: '[Orchid | 项目清单](codex://threads/12345678-0000-7000-8000-123456789abc)\n' +
+    linkedTask,
+};
+const placeholders = {
+  preview: samples.preview.slice(0, 59) + '…',
+  declared: samples.declared,
+  linked: ('Orchid | 项目清单 ' + linkedTask).slice(0, 59) + '…',
+};
 function mockProvider() {
   return createServer((req, res) => {
     req.resume();
@@ -118,8 +127,8 @@ async function seedThread(cli, cwd, env, kind = 'named') {
     const local = relative(toNamespacedPath(env.CODEX_HOME), toNamespacedPath(thread.path));
     assert(local && !isAbsolute(local) && local !== '..' && !local.startsWith('..' + sep),
       'Thread storage escaped the test profile');
-    if (kind === 'preview' || kind === 'declared') {
-      const prompt = sample(kind);
+    if (samples[kind]) {
+      const prompt = samples[kind];
       await request('turn/start', { threadId: thread.id, model: 'test',
         input: [{ type: 'text', text: prompt, text_elements: [] }] });
       while (true) {
@@ -130,7 +139,7 @@ async function seedThread(cli, cwd, env, kind = 'named') {
         assert.equal(update.params.turn.status, 'completed');
         break;
       }
-      await request('thread/name/set', { threadId: thread.id, name: placeholder(prompt) });
+      await request('thread/name/set', { threadId: thread.id, name: placeholders[kind] });
       const { thread: marked } = await request('thread/read', { threadId: thread.id, includeTurns: false });
       assert.equal(marked.preview, prompt);
     } else if (kind === 'named') {
@@ -193,11 +202,17 @@ async function main() {
     assert.equal(run('status').name, initial);
     // Use the actual CLI, both hook entries and the local RPC service.
     // Simulate only the model response and the Codex event envelopes.
-    writeFileSync(join(dirname(tool), 'projects.local.json'), JSON.stringify({ paths: { [cwd]: 'Codex' } }));
-    for (const kind of ['empty', 'preview', 'declared']) {
+    const cases = {
+      empty: [{ project: '', topic: '会话自动命名' }, desired],
+      preview: [{ project: 'Guessed project', topic: '会话自动命名' }, desired],
+      declared: [{ project: 'Orchid', topic: '展品编号规则' }, 'Orchid | 展品编号规则'],
+      linked: [{ project: 'Orchid', topic: '展厅清点表' }, 'Orchid | 展厅清点表'],
+    };
+    for (const [kind, [candidate, expected]] of Object.entries(cases)) {
+      const paths = kind === 'linked' ? {} : { [cwd]: 'Codex' };
+      writeFileSync(join(dirname(tool), 'projects.local.json'), JSON.stringify({ paths }));
       const fresh = await seedThread(cli, cwd, env, kind);
-      const before = kind === 'empty' ? null : placeholder(sample(kind));
-      const expected = kind === 'declared' ? 'Orchid | 展品编号规则' : desired;
+      const before = placeholders[kind] ?? null;
       testEnv.CODEX_SESSION_ID = testEnv.CODEX_THREAD_ID = fresh;
       const event = { hook_event_name: 'SessionStart', source: 'startup', session_id: fresh, cwd };
       const hook = spawnSync(process.execPath, [join(dirname(tool), 'auto-start.mjs')], {
@@ -206,9 +221,7 @@ async function main() {
       assert.equal(hook.status, 0);
       const instruction = JSON.parse(hook.stdout).hookSpecificOutput.additionalContext;
       const token = instruction.match(/--start '([\d.a-f]+)' --stdin/)[1];
-      input = JSON.stringify(kind === 'declared'
-        ? { project: 'Orchid', topic: '展品编号规则' }
-        : { project: kind === 'preview' ? 'Guessed project' : '', topic: '会话自动命名' });
+      input = JSON.stringify(candidate);
       function propose() {
         // The sandbox side must work even without a usable App Server or profile.
         const child = spawnSync(process.execPath, [tool, 'auto', '--start', token, '--stdin'], {
@@ -252,7 +265,7 @@ async function main() {
       input = JSON.stringify({ project: 'Atlas', topic: '其他任务' });
       deliver(propose());
       assert.equal(run('status').name, expected);
-      if (kind === 'preview' || kind === 'declared') {
+      if (before) {
         assert.equal(run('restore').status, 'restored');
         assert.equal(run('status').name, before);
       }
@@ -273,7 +286,7 @@ async function main() {
     'Refusing to clean an unexpected test path');
     rmSync(home, { recursive: true, maxRetries: 5, retryDelay: 200 });
   }
-  console.log('Isolated App Server passed: manual, empty, truncated preview, project conflict, declared project, restore, repeat and cross-thread protection.');
+  console.log('Isolated App Server passed: manual, empty, truncated preview, project conflict, declared project, linked request, restore, repeat and cross-thread protection.');
 }
 
 if (!process.env.NODE_TEST_CONTEXT) await main();

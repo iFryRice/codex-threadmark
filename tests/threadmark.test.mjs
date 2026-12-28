@@ -186,6 +186,28 @@ test('auto protects custom, structured, near-match, missing and ambiguous names'
   assert.deepEqual(writes, []);
 });
 
+test('auto replaces only a verbatim linked preview and restores from a fingerprint', async t => {
+  const label = 'Atlas | 示例清单';
+  const ref = '[' + label + '](codex://threads/12345678-0000-7000-8000-111111111111)';
+  const placeholder = label + ' 设计编号';
+  const { thread, writes, auto, run, file } = mock(t, label);
+  thread.preview = ref + '\n设计编号';
+  for (const other of [label, placeholder + ' ', label + ' 设计编码', ref + ' 设计编号']) {
+    thread.name = other;
+    assert.equal((await auto()).status, 'protected');
+  }
+  assert.deepEqual(writes, []);
+  thread.name = placeholder;
+  assert.equal((await auto()).status, 'renamed');
+  assert.equal(JSON.parse(readFileSync(file)).version, 2);
+  assert.doesNotMatch(readFileSync(file, 'utf8'), /设计编号|示例清单|codex:\/\//);
+  thread.preview = ref + '\n其他请求';
+  assert.equal((await run('restore')).status, 'protected');
+  thread.preview = ref + '\n设计编号';
+  assert.equal((await run('restore')).status, 'restored');
+  assert.deepEqual(writes, [title, placeholder]);
+});
+
 test('startup and root protections still apply to an exact placeholder', async t => {
   const { thread, auto, writes } = mock(t);
   thread.preview = name;

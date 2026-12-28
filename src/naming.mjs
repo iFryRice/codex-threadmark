@@ -33,17 +33,34 @@ function directory(value) {
     names: normalized.slice(root.length).split(path.sep).filter(Boolean) };
 }
 
+// A clause-final demonstrative can refer to a verified link. Keep a following
+// name, colon or assignment intact so explicit declarations still take priority.
+const projectPointer = /(?:(?:这个|该)项目|\bthis project\b)(?=\s*(?:[,，。.!！?？;；]|$))/iu;
+
 // Only return the evidence category. The preview is never saved or logged.
-export function projectEvidence(preview, candidate) {
+export function projectEvidence(preview, candidate, linkedProject) {
   const name = field(candidate ?? '');
   const text = typeof preview === 'string' ? preview.normalize('NFC').trim().replace(/\s+/gu, ' ') : '';
-  const markers = text.match(/项目|\bproject\b/giu) ?? [];
+  const pointer = linkedProject && projectPointer.exec(text);
+  const declarations = pointer ? text.replace(projectPointer, '') : text;
+  const markers = declarations.match(/项目|\bproject\b/giu) ?? [];
   if (markers.length > 1) return 'conflict';
-  if (!name || !text) return markers.length ? 'conflict' : 'absent';
+  if (!name) return markers.length || pointer ? 'conflict' : 'absent';
   const escaped = name.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&');
   const exact = new RegExp('(?<![A-Za-z0-9_.-])' + escaped + '(?![A-Za-z0-9_-])', 'iu');
   const match = exact.exec(text);
-  if (!match) return markers.length ? 'conflict' : 'absent';
+  if (!match) {
+    if (markers.length) return 'conflict';
+    if (pointer) {
+      const clause = text.slice(0, pointer.index).split(/[,，。.!！?？;；]/u).at(-1);
+      if (name !== linkedProject || /不|别|勿|无需|参考|对比|\b(?:not|never|unlike|compare)\b/iu.test(clause)) {
+        return 'conflict';
+      }
+    }
+    // A reference remains weaker than an explicit declaration. In particular
+    // it cannot override a conflicting directory mapping.
+    return name === linkedProject ? 'mentioned' : 'absent';
+  }
   const before = text.slice(0, match.index).trimEnd();
   const after = text.slice(match.index + name.length).trimStart();
   if (/(?:参考|类似|例如|比如|对比|借鉴|仿照|不是|并非|such as|like|from)\s*[「“"'《]?$/iu.test(before)) return 'conflict';

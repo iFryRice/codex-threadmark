@@ -12,16 +12,40 @@ function invalidResponse() {
   return failure('PROTOCOL', 'App Server 返回了无效的协议消息。');
 }
 
-// Project plain preview text to the Windows desktop's 60 UTF-16 unit title.
-// Compare to the stored name verbatim. Never normalize the stored side.
-export function placeholderFromPreview(preview) {
+// The desktop displays a leading thread link as its label. Never resolve the
+// link or use its ID as the target of an RPC.
+const threadLink = /^\[([^\[\]]+)\]\(codex:\/\/threads\/[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\)\s+(\S[\s\S]*)$/u;
+const protectedText = /[|｜¦∣│\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+
+function leadingReference(preview) {
   if (typeof preview !== 'string' || !preview.isWellFormed()) return null;
-  const line = preview.trim().replace(/\s+/gu, ' ');
-  if (!line || /[|｜¦∣│\p{Cc}\p{Cf}]/u.test(line)) return null;
+  const match = threadLink.exec(preview.trim());
+  if (!match) return null;
+  const [, label, request] = match;
+  const fields = label.split(' | ');
+  if (fields.length !== 2 || label !== label.replace(/\s+/gu, ' ') ||
+      fields.some(s => !s || s.trim() !== s || protectedText.test(s)) ||
+      /codex:\/\/threads\//iu.test(request)) return null;
+  return { label, project: fields[0], request };
+}
+
+// Match the desktop's 60 UTF-16 unit limit without normalizing the stored name.
+function desktopTitle(line) {
   if (line.length <= 60) return line;
   const prefix = line.slice(0, 59);
   const end = prefix.isWellFormed() ? prefix : prefix.slice(0, -1);
   return end.trimEnd() + '…';
+}
+
+export function placeholderFromPreview(preview, reference = leadingReference(preview)) {
+  if (typeof preview !== 'string' || !preview.isWellFormed()) return null;
+  const text = (reference?.request ?? preview).trim().replace(/\s+/gu, ' ');
+  if (!text || protectedText.test(text)) return null;
+  if (!reference) return desktopTitle(text);
+  const prefix = reference.label + ' ';
+  const title = desktopTitle(prefix + text);
+  // A truncated link label alone cannot prove that this is a new request.
+  return title.startsWith(prefix) && title.length > prefix.length ? title : null;
 }
 
 /** One short-lived JSONL connection. A timed-out mutation is never retried. */
@@ -127,10 +151,14 @@ export async function withAppServer(executable, callback, options = {}) {
           throw invalidResponse();
         }
         const { preview, ...metadata } = result.thread;
-        if (project !== undefined) metadata.projectEvidence = projectEvidence(preview, project);
+        const reference = leadingReference(preview);
+        if (project !== undefined) {
+          // Never count the old topic or link target as evidence for a new project.
+          metadata.projectEvidence = projectEvidence(reference?.request ?? preview, project, reference?.project);
+        }
         // Keep the derived value in memory only, outside JSON and object spreads.
         Object.defineProperty(metadata, 'placeholder', {
-          value: placeholderFromPreview(preview), enumerable: false
+          value: placeholderFromPreview(preview, reference), enumerable: false
         });
         return metadata;
       },

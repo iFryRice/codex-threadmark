@@ -107,6 +107,28 @@ test('explicit user project wins, ungrounded guesses defer to settings and ambig
   }).title, null);
 });
 
+test('a linked project can be referred to without repeating its name', () => {
+  const linked = (text, name = 'Atlas') => projectEvidence(text, name, 'Atlas');
+  const followup = '沿用这个项目，给展厅设计一张清点表。';
+  assert.equal(linked(followup), 'mentioned');
+  assert.equal(linked('继续该项目。请补充列名。'), 'mentioned');
+  assert.equal(linked('Continue this project, add a checklist.'), 'mentioned');
+  assert.equal(linked('接着做清点表。'), 'mentioned');
+  assert.equal(linked(followup, 'Orchid'), 'conflict');
+  assert.equal(projectEvidence(followup, 'Atlas'), 'conflict');
+  for (const request of ['这个项目叫 Orchid。', '这个项目：Orchid', '为 Orchid 项目整理清单。',
+    '参考这个项目，实际为 Orchid 项目整理清单。']) {
+    assert.equal(linked(request), 'conflict');
+    assert.equal(linked(request, 'Orchid'), 'declared');
+  }
+  assert.equal(linked('不要沿用这个项目，另起一份。'), 'conflict');
+  assert.equal(linked('请改做成本项目，按季度汇总。'), 'conflict');
+  assert.equal(linked('比较 Atlas 项目和 Orchid 项目。'), 'conflict');
+  const mapped = { ...projects, paths: { 'X:/Demo': 'Orchid' } };
+  assert.equal(build({ project: 'Atlas', topic: '清点表' },
+    { projects: mapped, automatic: true, evidence: linked(followup) }).title, null);
+});
+
 test('soft width limits return warnings and preserve the full name', () => {
   const project = '一个较长的项目名称';
   const topic = '必须完整保留信息而不随意截断任务名';
