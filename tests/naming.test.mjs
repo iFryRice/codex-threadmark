@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildTitle } from '../src/naming.mjs';
+import { buildTitle, projectEvidence } from '../src/naming.mjs';
 import settings from '../settings.json' with { type: 'json' };
 import projects from '../projects.json' with { type: 'json' };
 
@@ -71,6 +71,40 @@ test('rejects embedded delimiters, invisible text, paths and obvious secrets wit
       assert.throws(() => build(input), { name: 'TypeError', message: 'Invalid or sensitive title field' });
     }
   }
+});
+
+test('a configured workspace wins over guesses only in automatic mode', () => {
+  const mapped = { ...projects, paths: { 'X:/Demo': '示例', 'X:/Demo/Report': '项目报表' } };
+  const cwd = 'x:\\Demo\\Report\\src';
+  const guess = { project: '销售趋势', topic: '图表汇总' };
+  const auto = { cwd, projects: mapped, automatic: true };
+  assert.equal(build(guess, auto).title, '项目报表 | 图表汇总');
+  assert.equal(build(guess, { ...auto, cwd: '\\\\?\\X:\\Demo\\Report' }).project, '项目报表');
+  assert.equal(build({ ...guess, project: '项目简称' }, auto).reason, 'placeholder');
+  assert.equal(build(guess, { ...auto, cwd: 'X:/Demo/Reports' }).project, '示例');
+  assert.equal(build(guess, { ...auto, cwd: 'X:/Inbox' }).project, '销售趋势');
+  assert.equal(build(guess, { ...auto, automatic: false }).project, '销售趋势');
+  assert.throws(() => build({ ...guess, project: 'bad|name' }, auto), TypeError);
+});
+
+test('explicit user project wins, ungrounded guesses defer to settings and ambiguity skips', () => {
+  const auto = (preview, project) => build({ project, topic: '展品编号规则' }, {
+    cwd: 'X:/Demo/Analysis/sub', automatic: true, evidence: projectEvidence(preview, project),
+    projects: { ...projects, paths: { 'X:/Demo/Analysis': '示例评测' } }
+  });
+  assert.equal(auto('我正在做 Orchid 项目，请设计展品编号规则。', 'Orchid').title, 'Orchid | 展品编号规则');
+  assert.equal(auto('项目名称：Orchid，制定编号规则。', 'Orchid').project, 'Orchid');
+  assert.equal(auto('For project Orchid, suggest a rule.', 'Orchid').project, 'Orchid');
+  assert.equal(auto('编号命名建议', '').project, '示例评测');
+  assert.equal(auto('比较两种方法', '自造项目名').project, '示例评测');
+  for (const [prompt, suggestion] of [
+    ['我正在做 Orchid 项目', '示例评测'], ['我正在做 Orchid 项目', ''],
+    ['请参考 Orchid 项目说明', 'Orchid'], ['请对比 Orchid 项目和 Atlas 项目', 'Orchid'],
+    ['我在做 OrchidPlus 项目', 'Orchid'], ['看看 Orchid 的编号规则', 'Orchid'],
+  ]) assert.equal(auto(prompt, suggestion).title, null);
+  assert.equal(build({ project: '', topic: '编号' }, {
+    cwd: 'X:/Unmapped/TopicName', automatic: true, evidence: 'absent'
+  }).title, null);
 });
 
 test('soft width limits return warnings and preserve the full name', () => {

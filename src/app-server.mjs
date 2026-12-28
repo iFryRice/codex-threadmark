@@ -1,6 +1,8 @@
 import { spawn } from 'node:child_process';
 import { isAbsolute } from 'node:path';
 import { createInterface } from 'node:readline';
+import pkg from '../package.json' with { type: 'json' };
+import { projectEvidence } from './naming.mjs';
 
 function failure(type, message) {
   return Object.assign(new Error(message), { code: 'APP_SERVER_' + type });
@@ -8,6 +10,18 @@ function failure(type, message) {
 
 function invalidResponse() {
   return failure('PROTOCOL', 'App Server 返回了无效的协议消息。');
+}
+
+// Project plain preview text to the Windows desktop's 60 UTF-16 unit title.
+// Compare to the stored name verbatim. Never normalize the stored side.
+export function placeholderFromPreview(preview) {
+  if (typeof preview !== 'string' || !preview.isWellFormed()) return null;
+  const line = preview.trim().replace(/\s+/gu, ' ');
+  if (!line || /[|｜¦∣│\p{Cc}\p{Cf}]/u.test(line)) return null;
+  if (line.length <= 60) return line;
+  const prefix = line.slice(0, 59);
+  const end = prefix.isWellFormed() ? prefix : prefix.slice(0, -1);
+  return end.trimEnd() + '…';
 }
 
 /** One short-lived JSONL connection. A timed-out mutation is never retried. */
@@ -101,11 +115,11 @@ export async function withAppServer(executable, callback, options = {}) {
   }
 
   try {
-    await rpc('initialize', { clientInfo: { name: 'codex_threadmark', version: '1.0.0' } });
+    await rpc('initialize', { clientInfo: { name: 'codex_threadmark', version: pkg.version } });
     if (terminal) throw terminal;
     send({ method: 'initialized', params: {} });
     return await callback({
-      async readThread(threadId) {
+      async readThread(threadId, project) {
         const result = await rpc('thread/read', { threadId, includeTurns: false });
         if (!result?.thread || typeof result.thread !== 'object' ||
             Array.isArray(result.thread) || !Array.isArray(result.thread.turns) ||
@@ -113,6 +127,11 @@ export async function withAppServer(executable, callback, options = {}) {
           throw invalidResponse();
         }
         const { preview, ...metadata } = result.thread;
+        if (project !== undefined) metadata.projectEvidence = projectEvidence(preview, project);
+        // Keep the derived value in memory only, outside JSON and object spreads.
+        Object.defineProperty(metadata, 'placeholder', {
+          value: placeholderFromPreview(preview), enumerable: false
+        });
         return metadata;
       },
       async setName(threadId, name) {

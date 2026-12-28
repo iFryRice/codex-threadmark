@@ -1,4 +1,7 @@
-// Explicit local smoke test only. No real profile, model turns or saved chats.
+// Only temporary local profiles. The mock Responses endpoint never contacts a provider.
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
@@ -10,15 +13,35 @@ import {
   basename, dirname, isAbsolute, join, relative, sep, toNamespacedPath,
 } from 'node:path';
 import { createInterface } from 'node:readline';
+import pkg from '../package.json' with { type: 'json' };
+
+const sample = kind => kind === 'declared'
+  ? '为 Orchid 项目设计一套展品编号规则，区分展厅与展柜。'
+  : 'This is a long first message to exercise the local Codex sidebar preview in Threadmark.';
+const placeholder = prompt => prompt.length <= 60 ? prompt : prompt.slice(0, 59) + '…';
+function mockProvider() {
+  return createServer((req, res) => {
+    req.resume();
+    const data = { id: 'resp_test', object: 'response', model: 'test', output: [],
+      usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 } };
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    for (const status of ['created', 'completed']) {
+      const type = 'response.' + status;
+      const response = { ...data, status: status === 'created' ? 'in_progress' : status };
+      res.write('event: ' + type + '\ndata: ' + JSON.stringify({ type, response }) + '\n\n');
+    }
+    res.end();
+  });
+}
 
 const origin = 'codex_threadmark_test';
 const initial = '示例对话';
 const desired = 'Codex | 会话自动命名';
-const config = `model_provider = "test"
+const config = port => `model_provider = "test"
 model = "test"
 [model_providers.test]
 name = "test"
-base_url = "http://127.0.0.1:1/v1"
+base_url = "http://127.0.0.1:${port}/v1"
 wire_api = "responses"
 [features]
 hooks = false
@@ -46,7 +69,7 @@ function copyTool(home) {
   const source = dirname(import.meta.dirname);
   const target = join(home, 'tool');
   mkdirSync(join(target, 'src'), { recursive: true });
-  for (const file of ['rename.mjs', 'settings.json', 'projects.json', 'auto-start.mjs']) {
+  for (const file of ['rename.mjs', 'package.json', 'settings.json', 'projects.json', 'auto-start.mjs', 'auto-write.mjs']) {
     assert(lstatSync(join(source, file)).isFile());
     copyFileSync(join(source, file), join(target, file));
   }
@@ -57,7 +80,7 @@ function copyTool(home) {
   return join(target, 'rename.mjs');
 }
 
-async function seedThread(cli, cwd, env, named = true) {
+async function seedThread(cli, cwd, env, kind = 'named') {
   const proc = spawn(cli, ['app-server', '--stdio'], {
     cwd, env, shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
   });
@@ -82,7 +105,7 @@ async function seedThread(cli, cwd, env, named = true) {
     }
   }
   try {
-    await request('initialize', { clientInfo: { name: origin, version: '1.0.0' },
+    await request('initialize', { clientInfo: { name: origin, version: pkg.version },
       capabilities: { experimentalApi: true } });
     send({ method: 'initialized', params: {} });
     const { thread } = await request('thread/start', {
@@ -95,7 +118,22 @@ async function seedThread(cli, cwd, env, named = true) {
     const local = relative(toNamespacedPath(env.CODEX_HOME), toNamespacedPath(thread.path));
     assert(local && !isAbsolute(local) && local !== '..' && !local.startsWith('..' + sep),
       'Thread storage escaped the test profile');
-    if (named) {
+    if (kind === 'preview' || kind === 'declared') {
+      const prompt = sample(kind);
+      await request('turn/start', { threadId: thread.id, model: 'test',
+        input: [{ type: 'text', text: prompt, text_elements: [] }] });
+      while (true) {
+        const { value: line, done } = await responses.next();
+        assert(!done);
+        const update = JSON.parse(line);
+        if (update.method !== 'turn/completed') continue;
+        assert.equal(update.params.turn.status, 'completed');
+        break;
+      }
+      await request('thread/name/set', { threadId: thread.id, name: placeholder(prompt) });
+      const { thread: marked } = await request('thread/read', { threadId: thread.id, includeTurns: false });
+      assert.equal(marked.preview, prompt);
+    } else if (kind === 'named') {
       await request('thread/name/set', { threadId: thread.id, name: initial });
     } else {
       // Persist the otherwise empty fixture without starting a billable model turn.
@@ -122,10 +160,13 @@ async function main() {
   const prefix = 'codex-threadmark-it-';
   const home = mkdtempSync(join(parent, prefix));
   const created = lstatSync(home, { bigint: true });
+  const server = mockProvider();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
   try {
     const cwd = join(home, 'demo');
     mkdirSync(cwd);
-    writeFileSync(join(home, 'config.toml'), config, { flag: 'wx' });
+    writeFileSync(join(home, 'config.toml'), config(server.address().port), { flag: 'wx' });
     const tool = copyTool(home);
     const env = environment(home);
     const threadId = await seedThread(cli, cwd, env);
@@ -150,26 +191,79 @@ async function main() {
     assert.equal(run('status').name, desired);
     assert.equal(run('restore').status, 'restored');
     assert.equal(run('status').name, initial);
-    // Simulate the hook event and the active model's structured response.
-    // The server and cross-process title writes are real. No hook trust is granted.
-    const fresh = await seedThread(cli, cwd, env, false);
-    testEnv.CODEX_SESSION_ID = testEnv.CODEX_THREAD_ID = fresh;
-    const event = { hook_event_name: 'SessionStart', source: 'startup', session_id: fresh, cwd };
-    const hook = spawnSync(process.execPath, [join(dirname(tool), 'auto-start.mjs')], {
-      cwd, env: testEnv, encoding: 'utf8', input: JSON.stringify(event), windowsHide: true, timeout: 5000,
-    });
-    assert.equal(hook.status, 0);
-    const instruction = JSON.parse(hook.stdout).hookSpecificOutput.additionalContext;
-    const token = instruction.match(/--start '([\d.a-f]+)' --stdin/)[1];
-    input = JSON.stringify({ project: 'Codex', topic: '会话自动命名' });
-    assert.equal(run('auto', '--start', token, '--stdin').status, 'renamed');
-    assert.equal(run('status').name, desired);
-    input = JSON.stringify({ project: 'Atlas', topic: '其他任务' });
-    assert.equal(run('auto', '--start', token, '--stdin').status, 'protected');
-    testEnv.CODEX_SESSION_ID = testEnv.CODEX_THREAD_ID = threadId;
-    assert.equal(run('auto', '--start', token, '--stdin').reason, 'not_new_root');
+    // Use the actual CLI, both hook entries and the local RPC service.
+    // Simulate only the model response and the Codex event envelopes.
+    writeFileSync(join(dirname(tool), 'projects.local.json'), JSON.stringify({ paths: { [cwd]: 'Codex' } }));
+    for (const kind of ['empty', 'preview', 'declared']) {
+      const fresh = await seedThread(cli, cwd, env, kind);
+      const before = kind === 'empty' ? null : placeholder(sample(kind));
+      const expected = kind === 'declared' ? 'Orchid | 展品编号规则' : desired;
+      testEnv.CODEX_SESSION_ID = testEnv.CODEX_THREAD_ID = fresh;
+      const event = { hook_event_name: 'SessionStart', source: 'startup', session_id: fresh, cwd };
+      const hook = spawnSync(process.execPath, [join(dirname(tool), 'auto-start.mjs')], {
+        cwd, env: testEnv, encoding: 'utf8', input: JSON.stringify(event), windowsHide: true, timeout: 5000,
+      });
+      assert.equal(hook.status, 0);
+      const instruction = JSON.parse(hook.stdout).hookSpecificOutput.additionalContext;
+      const token = instruction.match(/--start '([\d.a-f]+)' --stdin/)[1];
+      input = JSON.stringify(kind === 'declared'
+        ? { project: 'Orchid', topic: '展品编号规则' }
+        : { project: kind === 'preview' ? 'Guessed project' : '', topic: '会话自动命名' });
+      function propose() {
+        // The sandbox side must work even without a usable App Server or profile.
+        const child = spawnSync(process.execPath, [tool, 'auto', '--start', token, '--stdin'], {
+          cwd, env: { ...testEnv, CODEX_APP_RUNTIME_CLI_PATH: '', CODEX_HOME: 'inaccessible' },
+          input, encoding: 'utf8', timeout: 5000, windowsHide: true,
+        });
+        assert.equal(child.status, 0);
+        assert.equal(JSON.parse(child.stdout).status, 'proposed');
+        const command = instruction.split('\n').find(line => line.includes(' | node '))
+          .replace('{"project":"项目简称","topic":"任务主题"}', input);
+        return { hook_event_name: 'PostToolUse', session_id: fresh, cwd, tool_name: 'Bash',
+          tool_input: { command }, tool_response: child.stdout };
+      }
+      function deliver(payload) {
+        // The hook only needs its registered binary and the trusted host event.
+        const result = spawnSync(process.execPath, [join(dirname(tool), 'auto-write.mjs'), cli], {
+          cwd, env, encoding: 'utf8', input: JSON.stringify(payload), windowsHide: true, timeout: 25000,
+        });
+        assert.ifError(result.error);
+        assert.equal(result.status, 0, result.stderr);
+        assert.deepEqual(JSON.parse(result.stdout), {});
+      }
+      if (kind === 'declared') {
+        const correct = input;
+        input = JSON.stringify({ project: 'Codex', topic: '展品编号规则' });
+        deliver(propose());
+        assert.equal(run('status').name, before);
+        input = correct;
+      }
+      const first = propose();
+      assert.equal(run('status').name, before);
+      deliver({ ...first, session_id: threadId });
+      assert.equal(run('status').name, before);
+      deliver(first);
+      const receipt = ['receipt', '--start', token];
+      const runtime = testEnv.CODEX_APP_RUNTIME_CLI_PATH;
+      testEnv.CODEX_APP_RUNTIME_CLI_PATH = '';
+      assert.deepEqual(run(...receipt), { status: 'saved' });
+      testEnv.CODEX_APP_RUNTIME_CLI_PATH = runtime;
+      assert.equal(run('status').name, expected);
+      input = JSON.stringify({ project: 'Atlas', topic: '其他任务' });
+      deliver(propose());
+      assert.equal(run('status').name, expected);
+      if (kind === 'preview' || kind === 'declared') {
+        assert.equal(run('restore').status, 'restored');
+        assert.equal(run('status').name, before);
+      }
+      testEnv.CODEX_SESSION_ID = testEnv.CODEX_THREAD_ID = threadId;
+      assert.equal(run(...receipt).reason, 'not_new_root');
+      assert.equal(run('auto', '--start', token, '--stdin').reason, 'not_new_root');
+    }
     assert.equal(run('status').name, initial);
   } finally {
+    server.close();
+    server.closeAllConnections();
     // Only remove this run's freshly created directory, never a substituted path.
     const current = lstatSync(home, { bigint: true });
     assert(isAbsolute(home) && dirname(home) === parent && basename(home).startsWith(prefix) &&
@@ -179,7 +273,7 @@ async function main() {
     'Refusing to clean an unexpected test path');
     rmSync(home, { recursive: true, maxRetries: 5, retryDelay: 200 });
   }
-  console.log('Isolated App Server passed: restore, automatic naming, repeat and cross-thread protection.');
+  console.log('Isolated App Server passed: manual, empty, truncated preview, project conflict, declared project, restore, repeat and cross-thread protection.');
 }
 
 if (!process.env.NODE_TEST_CONTEXT) await main();

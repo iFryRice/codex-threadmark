@@ -21,6 +21,7 @@ function field(value) {
 }
 
 function directory(value) {
+  value = value.replace(/^\\\\\?\\(?=[a-z]:\\)/i, '');
   const windows = /^(?:[a-z]:[\\/]|[\\/]{2})/i.test(value);
   const path = windows ? win32 : posix;
   if (!path.isAbsolute(value)) return null;
@@ -32,7 +33,26 @@ function directory(value) {
     names: normalized.slice(root.length).split(path.sep).filter(Boolean) };
 }
 
-function projectName(explicit, cwd, { aliases, paths, genericNames }) {
+// Only return the evidence category. The preview is never saved or logged.
+export function projectEvidence(preview, candidate) {
+  const name = field(candidate ?? '');
+  const text = typeof preview === 'string' ? preview.normalize('NFC').trim().replace(/\s+/gu, ' ') : '';
+  const markers = text.match(/项目|\bproject\b/giu) ?? [];
+  if (markers.length > 1) return 'conflict';
+  if (!name || !text) return markers.length ? 'conflict' : 'absent';
+  const escaped = name.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&');
+  const exact = new RegExp('(?<![A-Za-z0-9_.-])' + escaped + '(?![A-Za-z0-9_-])', 'iu');
+  const match = exact.exec(text);
+  if (!match) return markers.length ? 'conflict' : 'absent';
+  const before = text.slice(0, match.index).trimEnd();
+  const after = text.slice(match.index + name.length).trimStart();
+  if (/(?:参考|类似|例如|比如|对比|借鉴|仿照|不是|并非|such as|like|from)\s*[「“"'《]?$/iu.test(before)) return 'conflict';
+  if (/^[」”"'》]?\s*(?:项目|project\b)/iu.test(after) ||
+      /(?:项目(?:名(?:称)?)?|(?:^|\s)project(?: name)?)\s*(?:叫做|就是|名为|是|为|叫|is|named|[:：=])?\s*[「“"'《]?$/iu.test(before)) return 'declared';
+  return markers.length ? 'conflict' : 'mentioned';
+}
+
+function projectName(explicit, cwd, { aliases, paths, genericNames }, automatic, evidence) {
   if (!isRecord(aliases) || !isRecord(paths) || !Array.isArray(genericNames)) {
     throw new TypeError('Invalid project configuration');
   }
@@ -54,9 +74,9 @@ function projectName(explicit, cwd, { aliases, paths, genericNames }) {
   };
 
   const specified = resolve(explicit);
-  if (specified) return specified;
+  if (specified && (!automatic || evidence === 'declared')) return specified;
   const folder = directory(cwd);
-  if (!folder) return '';
+  if (!folder) return evidence === 'absent' ? '' : specified;
   let best = '';
   let length = 0;
   for (const [prefix, value] of Object.entries(paths)) {
@@ -67,7 +87,11 @@ function projectName(explicit, cwd, { aliases, paths, genericNames }) {
       length = mapping.key.length;
     }
   }
-  if (length) return best;
+  if (length) {
+    if (evidence === 'mentioned' && specified && best !== specified) return '';
+    return best;
+  }
+  if (specified && evidence !== 'absent') return specified;
   const { names } = folder;
   if (names.length === 2 && /^(?:home|users)$/i.test(names[0])) return '';
   // A known project can have nested source directories. Never use a parent's
@@ -76,7 +100,7 @@ function projectName(explicit, cwd, { aliases, paths, genericNames }) {
     const project = resolve(segment, true);
     if (project) return project;
   }
-  return resolve(names.at(-1));
+  return automatic ? '' : resolve(names.at(-1));
 }
 
 // Approximate sidebar width in CJK character units. Never truncate a title.
@@ -84,7 +108,7 @@ function units(value) {
   return [...value].reduce((sum, c) => sum + (c.codePointAt(0) < 128 ? 0.5 : 1), 0);
 }
 
-export function buildTitle(input, { cwd, settings, projects }) {
+export function buildTitle(input, { cwd, settings, projects, automatic = false, evidence }) {
   if (!isRecord(input) || Object.keys(input).some(k => !['ready', 'topic', 'project'].includes(k)) ||
       (input.ready !== undefined && typeof input.ready !== 'boolean')) {
     throw new TypeError('Invalid naming input');
@@ -94,7 +118,9 @@ export function buildTitle(input, { cwd, settings, projects }) {
     throw new TypeError('Invalid naming configuration');
   }
   const topic = field(input.topic ?? '');
-  const project = projectName(input.project ?? '', cwd, projects);
+  if (automatic && field(input.project ?? '') === '项目简称') return { title: null, reason: 'placeholder' };
+  if (automatic && evidence === 'conflict') return { title: null, reason: 'project_conflict' };
+  const project = projectName(input.project ?? '', cwd, projects, automatic, evidence);
   if (!topic) return { title: null, reason: 'missing_topic' };
   if (!project) return { title: null, reason: 'missing_project' };
   const title = project + ' | ' + topic;

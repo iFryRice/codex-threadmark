@@ -2,7 +2,10 @@
 using namespace System.Text.Json.Nodes
 
 [CmdletBinding()]
-param([ValidateSet('Enable','Check','Disable')][string]$Action = 'Check')
+param(
+    [ValidateSet('Enable','Check','Disable')][string]$Action = 'Check',
+    [string]$CodexPath = $env:CODEX_APP_RUNTIME_CLI_PATH
+)
 
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'This helper supports Windows only.' }
@@ -10,21 +13,40 @@ $directory = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.c
 if (-not [IO.Path]::IsPathFullyQualified($directory)) { throw 'CODEX_HOME must be absolute.' }
 $directory = [IO.Path]::GetFullPath($directory)
 $path = Join-Path $directory 'hooks.json'
-$entry = Join-Path $PSScriptRoot 'auto-start.mjs'
+if (-not $CodexPath) {
+    $CodexPath = (Get-Command codex.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+}
+if ($CodexPath -notmatch '^[A-Za-z]:[\\/]' -or [IO.Path]::GetFileName($CodexPath) -ne 'codex.exe' -or
+    -not [IO.File]::Exists($CodexPath)) { throw 'Expected an absolute local path to codex.exe.' }
+$CodexPath = [IO.Path]::GetFullPath($CodexPath)
 $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $cmd = Join-Path ([Environment]::SystemDirectory) 'cmd.exe'
-if ($cmd -match '\s' -or "$cmd$node$entry" -match '[%!"&|<>^$;\x60\x00-\x1f]') {
+if ($cmd -match '\s' -or "$cmd$node$PSScriptRoot$CodexPath" -match '[%!"&|<>^$;\x60\x00-\x1f]') {
     throw 'Unsafe shell character in executable or project path.'
 }
-if ($Action -eq 'Enable' -and -not (Test-Path -LiteralPath $entry -PathType Leaf)) {
-    throw 'The Threadmark startup script is missing.'
+$scripts = [ordered]@{
+    SessionStart = Join-Path $PSScriptRoot 'auto-start.mjs'
+    PostToolUse = Join-Path $PSScriptRoot 'auto-write.mjs'
 }
-# CALL keeps both quoted paths intact through the Windows shell.
-$command = '{0} /d /v:off /s /c call "{1}" "{2}"' -f $cmd, $node, $entry
-$groupText = ConvertTo-Json -Depth 5 -Compress -InputObject ([ordered]@{
-    matcher = '^startup$'
-    hooks = @([ordered]@{ type = 'command'; command = $command; timeout = 3 })
-})
+# Keep the existing startup definition byte-for-byte equivalent for hook trust.
+$groupsByEvent = @{}
+$patterns = @{}
+foreach ($event in $scripts.Keys) {
+    $entry = $scripts[$event]
+    if ($Action -eq 'Enable' -and -not [IO.File]::Exists($entry)) { throw 'Missing Threadmark hook script.' }
+    $patterns[$event] = '(?:^|[\s"''])' + [regex]::Escape($entry) + '(?=$|[\s"''])'
+    $command = '{0} /d /v:off /s /c call "{1}" "{2}"' -f $cmd, $node, $entry
+    $matcher = '^startup$'
+    $handler = [ordered]@{ type = 'command'; command = $command; timeout = 3 }
+    if ($event -eq 'PostToolUse') {
+        $matcher = '^Bash$'
+        $handler.command += ' "' + $CodexPath + '"'
+        $handler.timeout = 20
+        $handler.async = $true
+    }
+    $group = [ordered]@{ matcher = $matcher; hooks = @($handler) }
+    $groupsByEvent[$event] = [JsonNode]::Parse((ConvertTo-Json $group -Depth 5 -Compress))
+}
 
 function Assert-ThreadmarkPath([string]$Target) {
     if ((Test-Path -LiteralPath $Target) -and
@@ -33,8 +55,8 @@ function Assert-ThreadmarkPath([string]$Target) {
     }
 }
 
-function Find-ThreadmarkGroup([JsonObject]$Events) {
-    $found = -1
+function Find-ThreadmarkGroups([JsonObject]$Events) {
+    $found = @{}
     foreach ($item in $Events.GetEnumerator()) {
         $groups = $item.Value
         if ($groups -isnot [JsonArray]) { throw 'Unexpected hook event format.' }
@@ -46,18 +68,25 @@ function Find-ThreadmarkGroup([JsonObject]$Events) {
             foreach ($handler in $group['hooks']) {
                 if ($handler -isnot [JsonObject]) { throw 'Unexpected hook handler format.' }
                 $commands = foreach ($field in 'command','commandWindows','command_windows') {
-                    [string]$handler[$field]
+                    ([string]$handler[$field]).Replace('/', '\')
                 }
-                if (-not ($commands -match 'auto-start\.mjs')) { continue }
-                if ($found -ne -1 -or $item.Key -cne 'SessionStart' -or
-                    $group.Count -ne 2 -or [string]$group['matcher'] -cne '^startup$' -or
-                    $group['hooks'].Count -ne 1 -or $handler.Count -ne 3 -or
-                    [string]$handler['type'] -cne 'command' -or
-                    [string]$handler['command'] -cne $command -or
-                    $null -eq $handler['timeout'] -or $handler['timeout'].ToJsonString() -cne '3') {
-                    throw 'A changed or duplicate startup registration needs manual review.'
+                foreach ($event in $scripts.Keys) {
+                    if (-not ($commands -match $patterns[$event])) { continue }
+                    $expected = $groupsByEvent[$event]
+                    $definition = $expected['hooks'][0]
+                    if ($found.ContainsKey($event) -or $item.Key -cne $event -or $group.Count -ne 2 -or
+                        [string]$group['matcher'] -cne [string]$expected['matcher'] -or
+                        $group['hooks'].Count -ne 1 -or $handler.Count -ne $definition.Count) {
+                        throw 'A changed or duplicate Threadmark group needs manual review.'
+                    }
+                    foreach ($pair in $definition.GetEnumerator()) {
+                        $value = $handler[$pair.Key]
+                        if ($null -eq $value -or $value.ToJsonString() -cne $pair.Value.ToJsonString()) {
+                            throw 'A changed Threadmark handler needs manual review.'
+                        }
+                    }
+                    $found[$event] = $i
                 }
-                $found = $i
             }
         }
     }
@@ -84,19 +113,21 @@ try {
     if (-not $document.ContainsKey('hooks')) { $document.Add('hooks', [JsonObject]::new()) }
     $events = $document['hooks']
     if ($events -isnot [JsonObject]) { throw 'Expected a hooks object.' }
-    $index = Find-ThreadmarkGroup $events
-    $enabled = $index -ge 0
-    $change = ($Action -eq 'Enable' -and -not $enabled) -or ($Action -eq 'Disable' -and $enabled)
+    $indices = Find-ThreadmarkGroups $events
+    $change = $false
+    foreach ($event in $scripts.Keys) {
+        if ($Action -eq 'Disable' -and $indices.ContainsKey($event)) {
+            $events[$event].RemoveAt($indices[$event])
+        } elseif ($Action -eq 'Enable' -and -not $indices.ContainsKey($event)) {
+            if (-not $events.ContainsKey($event)) { $events.Add($event, [JsonArray]::new()) }
+            $events[$event].Add($groupsByEvent[$event])
+        } else { continue }
+        $change = $true
+    }
     $backup = $null
     if ($change) {
-        if ($enabled) {
-            $events['SessionStart'].RemoveAt($index)
-        } else {
-            if (-not $events.ContainsKey('SessionStart')) { $events.Add('SessionStart', [JsonArray]::new()) }
-            $events['SessionStart'].Add([JsonNode]::Parse($groupText))
-        }
-        $enabled = -not $enabled
-        if (((Find-ThreadmarkGroup $events) -ge 0) -ne $enabled) { throw 'Invalid registration result.' }
+        $indices = Find-ThreadmarkGroups $events
+        if ($indices.Count -ne $(if ($Action -eq 'Enable') { 2 } else { 0 })) { throw 'Invalid registration result.' }
         $options = [Text.Json.JsonSerializerOptions]::new()
         $options.WriteIndented = $true
         $options.Encoder = [Text.Encodings.Web.JavaScriptEncoder]::UnsafeRelaxedJsonEscaping
@@ -125,7 +156,14 @@ try {
             if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
         }
     }
-    [pscustomobject]@{ Registered = $enabled; Changed = $change; Path = $path; Backup = $backup }
+    [pscustomobject]@{
+        Registered = $indices.Count -eq 2
+        StartupRegistered = $indices.ContainsKey('SessionStart')
+        WriterRegistered = $indices.ContainsKey('PostToolUse')
+        Changed = $change
+        Path = $path
+        Backup = $backup
+    }
 } finally {
     if ($locked) { $mutex.ReleaseMutex() }
     $mutex.Dispose()

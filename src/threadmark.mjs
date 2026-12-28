@@ -1,10 +1,39 @@
 import { mkdir, lstat, open, readFile, rename, unlink } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
-import { eligible } from './startup.mjs';
+import { setTimeout as wait } from 'node:timers/promises';
+import { buildTitle } from './naming.mjs';
+import { eligible, validStart } from './startup.mjs';
 
 export function fail(code, message) {
   throw Object.assign(new Error(message), { code });
+}
+
+export async function configuredTitle(input, cwd, { automatic = false, evidence } = {}) {
+  const root = join(import.meta.dirname, '..');
+  const readConfig = async filename => JSON.parse((await readFile(join(root, filename), 'utf8')).replace(/^\uFEFF/, ''));
+  let settings, projects;
+  try {
+    settings = await readConfig('settings.json');
+    projects = await readConfig('projects.json');
+    // Personal paths and aliases belong outside the shareable configuration.
+    const local = await readConfig('projects.local.json').catch(err => {
+      if (err.code !== 'ENOENT') throw err;
+      return {};
+    });
+    if (!local || Array.isArray(local) || typeof local !== 'object' ||
+        Object.keys(local).some(k => !['aliases', 'paths'].includes(k))) throw new TypeError();
+    for (const key of Object.keys(local)) {
+      if (!local[key] || typeof local[key] !== 'object' || Array.isArray(local[key])) throw new TypeError();
+      projects[key] = { ...projects[key], ...local[key] };
+    }
+  } catch { fail('CONFIG', '无法读取题签的 JSON 配置。'); }
+  try {
+    return buildTitle(input, { cwd, settings, projects, automatic, evidence });
+  } catch {
+    fail('INPUT', '请检查项目、主题及配置。字段不能含路径、竖线、控制字符或疑似敏感信息。');
+  }
 }
 
 function normalize(path) {
@@ -20,7 +49,10 @@ export function currentContext(env, cwd) {
       env.CODEX_SESSION_ID !== id || !normalize(cwd)) {
     fail('NO_ROOT', '请在当前 Codex 主会话的原工作目录中运行。未核实会话，已停止。');
   }
-  const executable = env.CODEX_APP_RUNTIME_CLI_PATH || env.CODEX_CLI_PATH;
+  return localContext(id, cwd, env.CODEX_APP_RUNTIME_CLI_PATH || env.CODEX_CLI_PATH, env);
+}
+
+export function localContext(id, cwd, executable, env) {
   if (!normalize(executable) || !/^codex(?:\.exe)?$/i.test(basename(executable))) {
     fail('NO_CLI', '未找到当前 Codex 提供的可执行文件绝对路径。');
   }
@@ -40,7 +72,16 @@ function verify(t, { id, cwd, home, origin }) {
       !Object.hasOwn(t, 'name') || !(t.name === null || typeof t.name === 'string')) {
     fail('THREAD_MISMATCH', '会话身份、来源、目录或存储状态不符，已停止。');
   }
-  return t.name;
+  return t;
+}
+
+const fingerprint = name => createHash('sha256').update(name, 'utf8').digest('hex');
+
+// Version 2 never persists the placeholder. Reconstruct it from fresh metadata.
+function originalName(record, thread) {
+  if (record?.version !== 2) return record?.before;
+  const name = thread.placeholder;
+  return name && fingerprint(name) === record.placeholderHash ? name : undefined;
 }
 
 async function readRecord(file, id) {
@@ -53,11 +94,29 @@ async function readRecord(file, id) {
     if (err.code === 'ENOENT') return null;
     fail('BAD_RECORD', '无法安全读取本会话的恢复记录，已停止。');
   }
-  if (value?.version !== 1 || value.id !== id || typeof value.title !== 'string' || !value.title ||
-      !(value.before === null || typeof value.before === 'string') || value.before === value.title) {
+  const plain = value?.version === 1 && (value.before === null || typeof value.before === 'string') &&
+    value.before !== value.title;
+  const hashed = value?.version === 2 && !Object.hasOwn(value, 'before') &&
+    typeof value.placeholderHash === 'string' && /^[a-f0-9]{64}$/.test(value.placeholderHash);
+  if ((!plain && !hashed) || value.id !== id || typeof value.title !== 'string' || !value.title) {
     fail('BAD_RECORD', '恢复记录校验失败，已停止。');
   }
   return value;
+}
+
+// Keep the first turn open briefly for the asynchronous hook. Only a committed
+// journal follows setName + read-back. Never echo a title or issue a second set.
+export async function receipt(stateDir, env, cwd, start) {
+  const id = env.CODEX_THREAD_ID;
+  if (env.CODEX_SESSION_ID !== id || !validStart(start, id, cwd)) {
+    return { status: 'protected', reason: 'not_new_root' };
+  }
+  const file = join(stateDir, id + '.json');
+  for (const delay of [0, 80, 150, 300, 500, 750]) {
+    if (delay) await wait(delay);
+    if (await readRecord(file, id)) return { status: 'saved' };
+  }
+  return { status: 'unconfirmed' };
 }
 
 async function loadRecord(file, id) {
@@ -98,74 +157,96 @@ async function withLock(file, job) {
   }
 }
 
-function inspect(name, record) {
+function inspect(name, record, original) {
   if (!record) return name ? 'protected' : 'untitled';
   if (record.phase === '.pending') return 'uncertain';
-  if (record.phase === '.restored') return name === record.before ? 'original' : 'external_change';
-  if (name === record.title) return 'named';
-  if (name === record.before) return 'original';
-  return 'external_change';
+  if (record.phase !== '.restored' && name === record.title) return 'named';
+  return name === original ? 'original' : 'external_change';
 }
 
-export async function runAction(api, context, stateDir, { command, title, expect, start }) {
+export async function runAction(api, context, stateDir, { command, title, expect, start, proposal }) {
   if (!['status', 'apply', 'restore', 'auto'].includes(command)) fail('BAD_ACTION', '未知操作。');
   if (['apply', 'auto'].includes(command) && (typeof title !== 'string' || !title.trim())) {
     fail('NO_TITLE', '缺少新标题。');
   }
   const { id } = context;
-  const read = async () => verify(await api.readThread(id), context);
+  const read = async () => verify(await api.readThread(id, proposal ? (proposal.project ?? '') : undefined), context);
   const recordFile = join(stateDir, id + '.json');
-  const initial = await api.readThread(id);
-  const before = verify(initial, context);
+  const initial = await read();
+  const before = initial.name;
   if (command === 'auto' && (expect !== undefined || !eligible(start, context, initial))) {
     return { status: 'protected', reason: 'not_new_root' };
+  }
+  if (command === 'auto' && proposal) {
+    const evidence = initial.projectEvidence;
+    if (!evidence) return { status: 'protected', reason: 'missing_evidence' };
+    const resolved = await configuredTitle(proposal, context.cwd, { automatic: true, evidence });
+    if (!resolved.title) return { status: 'protected', reason: resolved.reason };
+    title = resolved.title;
   }
   const folder = await lstat(stateDir).catch(err => {
     if (err.code !== 'ENOENT') throw err;
   });
   if (folder && !folder.isDirectory()) fail('BAD_FOLDER', '状态目录不可用。');
   const record = await loadRecord(recordFile, id);
-  const state = inspect(before, record);
+  const original = originalName(record, initial);
+  const state = inspect(before, record, original);
   if (command === 'status') {
-    return { status: state, name: before, canRestore: state === 'named' && !!record.before };
+    return { status: state, name: before, canRestore: state === 'named' && !!original };
   }
 
+  const placeholder = command === 'auto' && !!before && before === initial.placeholder;
   let target;
   if (command === 'restore') {
     if (!record) return { status: 'no_record' };
     if (state === 'original') return { status: 'already_original' };
     if (state !== 'named') return { status: 'protected', reason: state };
-    if (!record.before) return { status: 'no_original_name' };
-    target = record.before;
+    if (record.version === 2 && !original) return { status: 'protected', reason: 'placeholder_unavailable' };
+    if (!original) return { status: 'no_original_name' };
+    target = original;
   } else {
     if (title === before) return { status: 'unchanged' };
     if (record) return { status: 'protected', reason: state };
-    if (expect !== undefined ? before !== expect : !!before) {
+    if (expect !== undefined ? before !== expect : !!before && !placeholder) {
       return { status: 'protected', reason: expect === undefined ? 'existing_name' : 'name_changed' };
     }
     target = title;
+  }
+
+  async function recheck() {
+    const current = await read();
+    if (current.name !== before) return 'name_changed';
+    if (proposal && current.projectEvidence !== initial.projectEvidence) return 'project_changed';
+    if (command === 'auto' && !eligible(start, context, current)) return 'not_new_root';
+    if ((placeholder && current.placeholder !== before) ||
+        (record?.version === 2 && current.placeholder !== target)) return 'placeholder_unavailable';
   }
 
   await mkdir(stateDir, { recursive: true, mode: 0o700 });
   if (!(await lstat(stateDir)).isDirectory()) fail('BAD_FOLDER', '状态目录不可用。');
   return withLock(join(stateDir, id + '.lock'), async () => {
     const latest = await loadRecord(recordFile, id);
-    if (latest?.phase !== record?.phase || latest?.before !== record?.before || latest?.title !== record?.title) {
+    if (latest?.phase !== record?.phase || latest?.before !== record?.before ||
+        latest?.placeholderHash !== record?.placeholderHash || latest?.title !== record?.title) {
       return { status: 'protected', reason: 'already_processed' };
     }
-    if ((await read()) !== before) return { status: 'protected', reason: 'name_changed' };
+    let reason = await recheck();
+    if (reason) return { status: 'protected', reason };
     const pendingFile = recordFile + '.pending';
-    if (!record) await remember(pendingFile, { version: 1, id, before, title: target });
+    if (!record) await remember(pendingFile, placeholder
+      ? { version: 2, id, placeholderHash: fingerprint(before), title: target }
+      : { version: 1, id, before, title: target });
     // The App Server has no conditional set. Check again immediately before writing.
     let sent = false;
     try {
-      if ((await read()) !== before) return { status: 'protected', reason: 'name_changed' };
+      reason = await recheck();
+      if (reason) return { status: 'protected', reason };
       sent = true;
       await api.setName(id, target);
-      if (await read() === target) {
+      if ((await read()).name === target) {
         if (record) await rename(recordFile, recordFile + '.restored');
         else await rename(pendingFile, recordFile);
-        return { status: command === 'restore' ? 'restored' : 'renamed', name: target };
+        return { status: command === 'restore' ? 'restored' : 'renamed', name: record?.version === 2 ? null : target };
       }
     } catch (err) {
       if (!sent) throw err;

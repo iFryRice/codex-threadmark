@@ -1,10 +1,9 @@
 #!/usr/bin/env node
-import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { withAppServer } from './src/app-server.mjs';
-import { buildTitle } from './src/naming.mjs';
-import { currentContext, fail, runAction } from './src/threadmark.mjs';
+import { validStart } from './src/startup.mjs';
+import { configuredTitle, currentContext, fail, receipt, runAction } from './src/threadmark.mjs';
 
 const root = import.meta.dirname;
 const usage = [
@@ -24,7 +23,7 @@ const usage = [
 
 function parse(argv) {
   const [command, ...args] = argv;
-  if (!['preview', 'apply', 'auto', 'status', 'restore'].includes(command)) fail('USAGE', usage);
+  if (!['preview', 'apply', 'auto', 'receipt', 'status', 'restore'].includes(command)) fail('USAGE', usage);
   const options = {};
   if (['preview', 'apply', 'auto'].includes(command)) {
     options.project = { type: 'string' };
@@ -32,13 +31,14 @@ function parse(argv) {
     options.stdin = { type: 'boolean' };
   }
   if (command === 'apply') options.expect = { type: 'string' };
-  if (command === 'auto') options.start = { type: 'string' };
+  if (['auto', 'receipt'].includes(command)) options.start = { type: 'string' };
   let parsed;
   try {
     parsed = parseArgs({ args, options, strict: true, allowPositionals: false, tokens: true });
   } catch { fail('USAGE', usage); }
   const { values, tokens } = parsed;
   if ((command === 'auto' && (!values.start || !values.stdin)) ||
+      (command === 'receipt' && !values.start) ||
       tokens.length !== Object.keys(values).length ||
       (values.stdin && (values.project !== undefined || values.topic !== undefined)) ||
       (values.expect !== undefined && (!values.expect.trim() || /[\p{Cc}\p{Cf}]/u.test(values.expect)))) {
@@ -60,47 +60,31 @@ async function fromStdin() {
   } catch { fail('INPUT', '需要有效的 UTF-8 JSON。'); }
 }
 
-async function candidate(args) {
-  const input = args.stdin ? await fromStdin() : { project: args.project, topic: args.topic };
-  const readConfig = async filename => JSON.parse((await readFile(join(root, filename), 'utf8')).replace(/^\uFEFF/, ''));
-  let settings, projects;
-  try {
-    settings = await readConfig('settings.json');
-    projects = await readConfig('projects.json');
-    // Personal paths and aliases belong outside the shareable configuration.
-    const local = await readConfig('projects.local.json').catch(err => {
-      if (err.code !== 'ENOENT') throw err;
-      return {};
-    });
-    if (!local || Array.isArray(local) || typeof local !== 'object' ||
-        Object.keys(local).some(k => !['aliases', 'paths'].includes(k))) throw new TypeError();
-    for (const key of Object.keys(local)) {
-      if (!local[key] || typeof local[key] !== 'object' || Array.isArray(local[key])) throw new TypeError();
-      projects[key] = { ...projects[key], ...local[key] };
-    }
-  } catch { fail('CONFIG', '无法读取题签的 JSON 配置。'); }
-  try {
-    return buildTitle(input, { cwd: process.cwd(), settings, projects });
-  } catch {
-    fail('INPUT', '请检查项目、主题及配置。字段不能含路径、竖线、控制字符或疑似敏感信息。');
-  }
-}
-
 async function main(argv) {
   const args = parse(argv);
+  if (args.command === 'receipt') return receipt(join(root, '.state'), process.env, process.cwd(), args.start);
   let proposed;
   if (['preview', 'apply', 'auto'].includes(args.command)) {
-    proposed = await candidate(args);
+    const input = args.stdin ? await fromStdin() : { project: args.project, topic: args.topic };
+    proposed = await configuredTitle(input, process.cwd(), { automatic: args.command === 'auto' });
     if (!proposed.title) return { status: 'deferred', reason: proposed.reason };
-    if (args.command === 'auto' && (proposed.project === '项目简称' || proposed.topic === '任务主题')) {
-      return { status: 'deferred', reason: 'placeholder' };
+    if (args.command === 'auto') {
+      if (proposed.project === '项目简称' || proposed.topic === '任务主题') {
+        return { status: 'deferred', reason: 'placeholder' };
+      }
+      const { CODEX_THREAD_ID: id, CODEX_SESSION_ID: session } = process.env;
+      if (session !== id || !validStart(args.start, id, process.cwd())) {
+        return { status: 'protected', reason: 'not_new_root' };
+      }
+      // No profile, App Server or journal access from the sandbox.
+      return { status: 'proposed', start: args.start, input };
     }
     if (args.command === 'preview') return { status: 'preview', ...proposed };
   }
   const context = currentContext(process.env, process.cwd());
   const result = await withAppServer(context.executable, api =>
     runAction(api, context, join(root, '.state'), {
-      command: args.command, title: proposed?.title, expect: args.expect, start: args.start
+      command: args.command, title: proposed?.title, expect: args.expect
     })
   );
   if (proposed?.warnings.length) result.warnings = proposed.warnings;

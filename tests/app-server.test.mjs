@@ -1,7 +1,20 @@
 import { strict as assert } from 'node:assert';
 import { spawn } from 'node:child_process';
 import { test } from 'node:test';
-import { withAppServer } from '../src/app-server.mjs';
+import { placeholderFromPreview, withAppServer } from '../src/app-server.mjs';
+
+test('projects only the preview using desktop whitespace and UTF-16 truncation rules', () => {
+  const prefix = '🧭'.repeat(29);
+  assert.equal(placeholderFromPreview('  初始\n  标题  '), '初始 标题');
+  assert.equal(placeholderFromPreview(prefix + '一二'), prefix + '一二');
+  assert.equal(placeholderFromPreview(prefix + '🧭二'), prefix + '…');
+  assert.equal(placeholderFromPreview(prefix + ' 一二'), prefix + '…');
+  assert.equal(placeholderFromPreview(prefix + '一二三'), prefix + '一…');
+  assert.equal(placeholderFromPreview('a'.repeat(500)), 'a'.repeat(59) + '…');
+  for (const unsafe of [null, {}, 3, '', '   ', 'Atlas | 示例', '题签｜示例', '第一行\0第二行', '\ud800']) {
+    assert.equal(placeholderFromPreview(unsafe), null);
+  }
+});
 
 // Use Node as an isolated JSONL peer. No test starts a real Codex process.
 const peer = String.raw`
@@ -62,7 +75,11 @@ test('uses JSONL handshake, metadata-only reads, notifications and a single writ
   const fixture = mock('ok');
   const title = 'Codex | 会话自动命名';
   const value = await withAppServer(process.execPath, async ({ readThread, setName }) => {
-    assert.deepEqual(await readThread('root'), { id: 'root', name: 'old', turns: [], writes: 0 });
+    const before = await readThread('root');
+    assert.deepEqual(before, { id: 'root', name: 'old', turns: [], writes: 0 });
+    assert.equal(before.placeholder, 'PRIVATE_PREVIEW');
+    assert.equal(before.preview, undefined);
+    assert.doesNotMatch(JSON.stringify(before), /PRIVATE/);
     await setName('root', title);
     return readThread('root');
   }, fixture.options);
