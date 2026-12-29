@@ -9,11 +9,11 @@ const cwd = process.cwd();
 const id = '72345678-0000-7000-8000-123456789abc';
 const script = join(import.meta.dirname, '..', 'rename.mjs');
 const writer = join(import.meta.dirname, '..', 'auto-write.mjs');
-const input = { project: "O'Neil", topic: '导出文件命名' };
+const input = { project: "O'Neil", category: '', topic: '导出文件命名' };
 const instruction = onStart({ session_id: id, cwd, hook_event_name: 'SessionStart', source: 'startup' }, script)
   .hookSpecificOutput.additionalContext;
 const command = instruction.split('\n').find(line => line.includes(' | node '))
-  .replace('项目简称', "O''Neil").replace('任务主题', input.topic);
+  .replace('项目简称', "O''Neil").replace('主题分类', '').replace('任务主题', input.topic);
 const start = command.match(/--start '([\d.a-f]+)'/)[1];
 const result = { status: 'proposed', start, input };
 const event = { hook_event_name: 'PostToolUse', session_id: id, cwd, tool_name: 'Bash',

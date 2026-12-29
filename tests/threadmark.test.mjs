@@ -44,6 +44,47 @@ function mock(t, initial = name) {
   return { thread, api, writes, run, apply, auto, file: join(dir, id + '.json'), lock: join(dir, id + '.lock') };
 }
 
+test('sidebar checks bind both names to the current root without changing storage', async t => {
+  const { thread, run, apply, writes } = mock(t);
+  const calls = [];
+  const desktop = async request => {
+    calls.push(request);
+    return request.sync ? 'visible' : 'stale';
+  };
+  const check = (sync = false) => run('sidebar', { desktop, sync });
+  assert.equal((await check(true)).status, 'protected');
+  assert.equal(calls.length, 0);
+  await apply();
+  assert.deepEqual(await check(), { status: 'stale' });
+  assert.deepEqual(await check(true), { status: 'visible' });
+  assert.deepEqual(calls, [false, true].map(sync => ({ previous: name, saved: title, sync })));
+  thread.name = 'Atlas | 独立改名';
+  assert.equal((await check(true)).status, 'protected');
+  assert.equal(calls.length, 2);
+  assert.deepEqual(writes, [title]);
+});
+
+test('sidebar handles an exact preview without a journal and rejects a concurrent rename', async t => {
+  const { thread, run, writes } = mock(t, title);
+  thread.preview = '选购展示架有什么要点？';
+  const result = await run('sidebar', { sync: true, desktop: async request => {
+    assert.deepEqual(request, { previous: thread.preview, saved: title, sync: true });
+    thread.name = 'Atlas | 新标题';
+    return 'visible';
+  } });
+  assert.deepEqual(result, { status: 'protected', reason: 'name_changed' });
+  assert.deepEqual(writes, []);
+});
+
+test('unverifiable or missing previews cannot authorize desktop writes', async t => {
+  const { thread, run, auto } = mock(t);
+  thread.preview = name;
+  assert.equal((await auto()).status, 'renamed');
+  thread.preview = 'different';
+  const result = await run('sidebar', { sync: true, desktop: async () => assert.fail('no desktop access') });
+  assert.equal(result.status, 'protected');
+});
+
 test('identifies the calling root only, without guessing from recent history', () => {
   assert.equal(context.id, id);
   for (const patch of [

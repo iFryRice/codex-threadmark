@@ -18,12 +18,14 @@ import pkg from '../package.json' with { type: 'json' };
 const linkedTask = '沿用这个项目，按展厅整理清点表。' +
   '每个展品一行，列出编号、展柜位置与说明文字。请补充一行虚构示例，方便测试导出和打印。';
 const samples = {
+  category: '怎样选择无线鼠标和有线鼠标？',
   preview: 'This is a long first message to exercise the local Codex sidebar preview in Threadmark.',
   declared: '为 Orchid 项目设计一套展品编号规则，区分展厅与展柜。',
   linked: '[Orchid | 项目清单](codex://threads/12345678-0000-7000-8000-123456789abc)\n' +
     linkedTask,
 };
 const placeholders = {
+  category: samples.category,
   preview: samples.preview.slice(0, 59) + '…',
   declared: samples.declared,
   linked: ('Orchid | 项目清单 ' + linkedTask).slice(0, 59) + '…',
@@ -177,6 +179,19 @@ async function main() {
     mkdirSync(cwd);
     writeFileSync(join(home, 'config.toml'), config(server.address().port), { flag: 'wx' });
     const tool = copyTool(home);
+    // Substitute only the interactive UI in the isolated copy. Test the real
+    // CLI, App Server readback, PowerShell stdin decoding and opt-in flag.
+    const encode = text => Buffer.from(text).toString('base64');
+    writeFileSync(join(dirname(tool), 'src', 'sidebar.ps1'), [
+      '$ErrorActionPreference = "Stop"',
+      '[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)',
+      '$data = [Console]::In.ReadToEnd() | ConvertFrom-Json',
+      'function Encode-Label($value) { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($value)) }',
+      `if ((Encode-Label $data.previous) -cne '${encode(initial)}') { exit 1 }`,
+      `if ((Encode-Label $data.saved) -cne '${encode(desired)}') { exit 1 }`,
+      'if ($data.sync -isnot [bool]) { exit 1 }',
+      'if ($data.sync) { "visible" } else { "stale" }'
+    ].join('\n'));
     const env = environment(home);
     const threadId = await seedThread(cli, cwd, env);
     const testEnv = {
@@ -198,18 +213,22 @@ async function main() {
     assert.equal(run(...apply).status, 'protected');
     assert.equal(run(...apply, '--expect', initial).status, 'renamed');
     assert.equal(run('status').name, desired);
+    assert.deepEqual(run('sidebar'), { status: 'stale' });
+    assert.deepEqual(run('sidebar', '--sync'), { status: 'visible' });
+    assert.equal(run('status').name, desired);
     assert.equal(run('restore').status, 'restored');
     assert.equal(run('status').name, initial);
     // Use the actual CLI, both hook entries and the local RPC service.
     // Simulate only the model response and the Codex event envelopes.
     const cases = {
-      empty: [{ project: '', topic: '会话自动命名' }, desired],
+      empty: [{ project: '', category: '软件', topic: '会话自动命名' }, desired],
+      category: [{ project: '', category: '硬件', topic: '鼠标选购' }, '硬件 | 鼠标选购'],
       preview: [{ project: 'Guessed project', topic: '会话自动命名' }, desired],
       declared: [{ project: 'Orchid', topic: '展品编号规则' }, 'Orchid | 展品编号规则'],
       linked: [{ project: 'Orchid', topic: '展厅清点表' }, 'Orchid | 展厅清点表'],
     };
     for (const [kind, [candidate, expected]] of Object.entries(cases)) {
-      const paths = kind === 'linked' ? {} : { [cwd]: 'Codex' };
+      const paths = ['linked', 'category'].includes(kind) ? {} : { [cwd]: 'Codex' };
       writeFileSync(join(dirname(tool), 'projects.local.json'), JSON.stringify({ paths }));
       const fresh = await seedThread(cli, cwd, env, kind);
       const before = placeholders[kind] ?? null;
@@ -231,7 +250,7 @@ async function main() {
         assert.equal(child.status, 0);
         assert.equal(JSON.parse(child.stdout).status, 'proposed');
         const command = instruction.split('\n').find(line => line.includes(' | node '))
-          .replace('{"project":"项目简称","topic":"任务主题"}', input);
+          .replace('{"project":"项目简称","category":"主题分类","topic":"任务主题"}', input);
         return { hook_event_name: 'PostToolUse', session_id: fresh, cwd, tool_name: 'Bash',
           tool_input: { command }, tool_response: child.stdout };
       }
@@ -286,7 +305,7 @@ async function main() {
     'Refusing to clean an unexpected test path');
     rmSync(home, { recursive: true, maxRetries: 5, retryDelay: 200 });
   }
-  console.log('Isolated App Server passed: manual, empty, truncated preview, project conflict, declared project, linked request, restore, repeat and cross-thread protection.');
+  console.log('Isolated App Server passed: manual, empty, category fallback, truncated preview, project conflict, declared project, linked request, restore, repeat and cross-thread protection.');
 }
 
 if (!process.env.NODE_TEST_CONTEXT) await main();

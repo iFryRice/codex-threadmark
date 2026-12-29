@@ -1,5 +1,16 @@
 /.state/
 /projects.local.json
+/.codex/
+/sessions/
+/archived_sessions/
+/session_index.jsonl
+/history.jsonl
+/rollout-*.jsonl
+/state_*.sqlite*
+/logs_*.sqlite*
+/hooks.json
+/auth.json
+/config.toml
 /node_modules/
 *.log
 .env

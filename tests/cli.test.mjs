@@ -35,7 +35,8 @@ test('unknown flags, mixed sources and model-supplied overrides are refused', ()
     ['apply', '--thread-id', 'some'], ['preview', '--stdin', '--topic', 'x'],
     ['restore', '--expect', 'other'], ['status', '--topic', 'x'],
     ['apply', '--topic', 'first', '--topic', 'second'],
-    ['apply', '--stdin'], ['preview', '--stdin']
+    ['apply', '--stdin'], ['preview', '--stdin'], ['auto', '--sync'], ['sidebar', '--expect', 'override'],
+    ['sidebar', '--thread-id', 'other'], ['sidebar', '--stdin'], ['sidebar', '--sync', '--sync']
   ]) {
     const child = run(args, '{"project":"demo","topic":"a","expect":"PRIVATE_DATA"}');
     assert.equal(child.status, 1);

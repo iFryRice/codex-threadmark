@@ -12,6 +12,7 @@ const usage = [
   'node "' + process.argv[1] + '" <操作> [参数]',
   '  preview [--project 项目] --topic 主题',
   '  status',
+  '  sidebar [--sync]  检查 Windows 桌面侧栏。仅 --sync 尝试同步当前打开的旧标题。',
   '  apply [--project 项目] --topic 主题 [--expect 既有标题]',
   '  restore',
   '',
@@ -23,8 +24,9 @@ const usage = [
 
 function parse(argv) {
   const [command, ...args] = argv;
-  if (!['preview', 'apply', 'auto', 'receipt', 'status', 'restore'].includes(command)) fail('USAGE', usage);
+  if (!['preview', 'apply', 'auto', 'receipt', 'status', 'restore', 'sidebar'].includes(command)) fail('USAGE', usage);
   const options = {};
+  if (command === 'sidebar') options.sync = { type: 'boolean' };
   if (['preview', 'apply', 'auto'].includes(command)) {
     options.project = { type: 'string' };
     options.topic = { type: 'string' };
@@ -82,9 +84,10 @@ async function main(argv) {
     if (args.command === 'preview') return { status: 'preview', ...proposed };
   }
   const context = currentContext(process.env, process.cwd());
+  const desktop = args.command === 'sidebar' ? (await import('./src/sidebar.mjs')).checkSidebar : undefined;
   const result = await withAppServer(context.executable, api =>
     runAction(api, context, join(root, '.state'), {
-      command: args.command, title: proposed?.title, expect: args.expect
+      command: args.command, title: proposed?.title, expect: args.expect, desktop, sync: args.sync
     })
   );
   if (proposed?.warnings.length) result.warnings = proposed.warnings;

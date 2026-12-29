@@ -164,8 +164,8 @@ function inspect(name, record, original) {
   return name === original ? 'original' : 'external_change';
 }
 
-export async function runAction(api, context, stateDir, { command, title, expect, start, proposal }) {
-  if (!['status', 'apply', 'restore', 'auto'].includes(command)) fail('BAD_ACTION', '未知操作。');
+export async function runAction(api, context, stateDir, { command, title, expect, start, proposal, desktop, sync }) {
+  if (!['status', 'apply', 'restore', 'auto', 'sidebar'].includes(command)) fail('BAD_ACTION', '未知操作。');
   if (['apply', 'auto'].includes(command) && (typeof title !== 'string' || !title.trim())) {
     fail('NO_TITLE', '缺少新标题。');
   }
@@ -193,6 +193,30 @@ export async function runAction(api, context, stateDir, { command, title, expect
   const state = inspect(before, record, original);
   if (command === 'status') {
     return { status: state, name: before, canRestore: state === 'named' && !!original };
+  }
+  if (command === 'sidebar') {
+    // Never accept names from the command line or send the preview to stdout.
+    if (record && state !== 'named') return { status: 'protected', reason: state };
+    if (initial.source !== 'vscode' || !/^[^|\p{C}]+ \| [^|\p{C}]+$/u.test(before ?? '')) {
+      return { status: 'protected', reason: 'no_saved_title' };
+    }
+    const previous = record?.version === 2 ? original : original ?? initial.placeholder;
+    if (!previous || previous === before || /[\p{C}]/u.test(previous)) {
+      return { status: 'protected', reason: 'placeholder_unavailable' };
+    }
+    const unchanged = async () => {
+      const fresh = await read();
+      return fresh.name === before && fresh.placeholder === initial.placeholder;
+    };
+    const changed = { status: 'protected', reason: 'name_changed' };
+    const check = async () => {
+      if (sync === true && !await unchanged()) return changed;
+      const status = await desktop({ previous, saved: before, sync: sync === true });
+      return await unchanged() ? { status } : changed;
+    };
+    if (sync !== true) return check();
+    await mkdir(stateDir, { recursive: true, mode: 0o700 });
+    return withLock(join(stateDir, id + '.lock'), check);
   }
 
   const placeholder = command === 'auto' && !!before && before === initial.placeholder;

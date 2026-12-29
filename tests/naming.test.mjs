@@ -73,6 +73,30 @@ test('rejects embedded delimiters, invisible text, paths and obvious secrets wit
   }
 });
 
+test('automatic categories only fill a missing project for standalone questions', () => {
+  const input = { project: '', category: '硬件', topic: '鼠标选购' };
+  const auto = { automatic: true, evidence: projectEvidence('怎样选择无线鼠标和有线鼠标？', '') };
+  assert.equal(build(input, { automatic: true }).title, '硬件 | 鼠标选购');
+  assert.equal(build(input, auto).title, '硬件 | 鼠标选购');
+  assert.equal(build({ ...input, category: 'AI工具', topic: '语音转写' }, auto).title, 'AI工具 | 语音转写');
+  assert.equal(build(input, { ...auto, cwd: 'X:/Atlas/src' }).project, 'Atlas');
+  const mapped = { ...projects, paths: { 'X:/Demo': '示例' } };
+  assert.equal(build(input, { ...auto, projects: mapped }).project, '示例');
+  assert.equal(build({ ...input, project: 'Orchid' }, { ...auto, projects: mapped,
+    evidence: projectEvidence('为 Orchid 项目采购鼠标', 'Orchid') }).project, 'Orchid');
+  for (const preview of ['为 Orchid 项目采购鼠标', '', '[示例](codex://threads/invalid)']) {
+    assert.equal(build(input, { ...auto, evidence: projectEvidence(preview, '') }).title, null);
+  }
+  assert.equal(build(input, { ...auto, evidence: projectEvidence('仅供参考', '', 'Atlas') }).title, null);
+  assert.equal(build({ ...input, project: 'Guess' }, auto).title, null);
+  assert.equal(build({ ...input, category: 'Inbox' }, auto).title, null);
+  assert.equal(build({ ...input, category: '主题分类' }, auto).reason, 'placeholder');
+  assert.throws(() => build(input), TypeError);
+  for (const category of ['硬件 | 软件', '2026', 'a b', '超过八个字的分类名称', 'C:/data', {}]) {
+    assert.throws(() => build({ ...input, category }, auto), TypeError);
+  }
+});
+
 test('a configured workspace wins over guesses only in automatic mode', () => {
   const mapped = { ...projects, paths: { 'X:/Demo': '示例', 'X:/Demo/Report': '项目报表' } };
   const cwd = 'x:\\Demo\\Report\\src';

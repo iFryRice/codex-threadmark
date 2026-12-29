@@ -45,7 +45,10 @@ export function projectEvidence(preview, candidate, linkedProject) {
   const declarations = pointer ? text.replace(projectPointer, '') : text;
   const markers = declarations.match(/项目|\bproject\b/giu) ?? [];
   if (markers.length > 1) return 'conflict';
-  if (!name) return markers.length || pointer ? 'conflict' : 'absent';
+  if (!name) {
+    if (markers.length || pointer) return 'conflict';
+    return !text || linkedProject || /codex:\/\/threads\//iu.test(text) ? 'unresolved' : 'absent';
+  }
   const escaped = name.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&');
   const exact = new RegExp('(?<![A-Za-z0-9_.-])' + escaped + '(?![A-Za-z0-9_-])', 'iu');
   const match = exact.exec(text);
@@ -69,7 +72,7 @@ export function projectEvidence(preview, candidate, linkedProject) {
   return markers.length ? 'conflict' : 'mentioned';
 }
 
-function projectName(explicit, cwd, { aliases, paths, genericNames }, automatic, evidence) {
+function projectName(explicit, cwd, { aliases, paths, genericNames }, { automatic, evidence, category }) {
   if (!isRecord(aliases) || !isRecord(paths) || !Array.isArray(genericNames)) {
     throw new TypeError('Invalid project configuration');
   }
@@ -117,7 +120,10 @@ function projectName(explicit, cwd, { aliases, paths, genericNames }, automatic,
     const project = resolve(segment, true);
     if (project) return project;
   }
-  return automatic ? '' : resolve(names.at(-1));
+  if (!automatic) return resolve(names.at(-1));
+  // The proposal has no preview. The writer checks it again against live evidence.
+  if (explicit || (evidence !== undefined && evidence !== 'absent') || generic.has(category.toLowerCase())) return '';
+  return category;
 }
 
 // Approximate sidebar width in CJK character units. Never truncate a title.
@@ -126,7 +132,8 @@ function units(value) {
 }
 
 export function buildTitle(input, { cwd, settings, projects, automatic = false, evidence }) {
-  if (!isRecord(input) || Object.keys(input).some(k => !['ready', 'topic', 'project'].includes(k)) ||
+  const allowed = automatic ? ['ready', 'topic', 'project', 'category'] : ['ready', 'topic', 'project'];
+  if (!isRecord(input) || Object.keys(input).some(k => !allowed.includes(k)) ||
       (input.ready !== undefined && typeof input.ready !== 'boolean')) {
     throw new TypeError('Invalid naming input');
   }
@@ -135,9 +142,16 @@ export function buildTitle(input, { cwd, settings, projects, automatic = false, 
     throw new TypeError('Invalid naming configuration');
   }
   const topic = field(input.topic ?? '');
-  if (automatic && field(input.project ?? '') === '项目简称') return { title: null, reason: 'placeholder' };
+  const explicit = field(input.project ?? '');
+  const category = field(input.category ?? '');
+  if (automatic && (explicit === '项目简称' || category === '主题分类' || topic === '任务主题')) {
+    return { title: null, reason: 'placeholder' };
+  }
+  if (category && !/^[\p{Script=Han}A-Za-z][\p{Script=Han}A-Za-z0-9]{1,7}$/u.test(category)) {
+    throw new TypeError('Invalid category');
+  }
   if (automatic && evidence === 'conflict') return { title: null, reason: 'project_conflict' };
-  const project = projectName(input.project ?? '', cwd, projects, automatic, evidence);
+  const project = projectName(explicit, cwd, projects, { automatic, evidence, category });
   if (!topic) return { title: null, reason: 'missing_topic' };
   if (!project) return { title: null, reason: 'missing_project' };
   const title = project + ' | ' + topic;
